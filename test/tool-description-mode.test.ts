@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setDefaultsDisabled, setToolDescriptionMode } from "../src/agent-types.js";
 import { DEFAULT_AGENTS } from "../src/default-agents.js";
 import subagentsExtension from "../src/index.js";
 import { setWorktreeIsolationEnabled } from "../src/worktree.js";
@@ -25,6 +26,9 @@ function makePi() {
         tools.set(tool.name, tool);
       }),
       registerCommand: vi.fn(),
+      registerEntryRenderer: vi.fn(),
+      registerFlag: vi.fn(),
+      getFlag: vi.fn(),
       on: vi.fn((event: string, handler: any) => {
         handlers.set(event, handler);
       }),
@@ -81,6 +85,8 @@ describe("toolDescriptionMode", () => {
     // previous test left it. Reset it so each setup()'s settings decide, and
     // so the "default" assertions below really test the default.
     setWorktreeIsolationEnabled(true);
+    setDefaultsDisabled(false);
+    setToolDescriptionMode("full");
     process.chdir(prevCwd);
     if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -95,23 +101,7 @@ describe("toolDescriptionMode", () => {
     const desc: string = tools.get("Agent").description;
     expect(desc).toContain("## Usage notes");
     expect(desc).toContain("## Writing the prompt");
-    // Full agent descriptions are embedded rather than truncated to one sentence.
-    expect(desc).toContain(DEFAULT_AGENTS.get("Explore")?.description);
-  });
-
-  it("routes by requested deliverable rather than need for codebase search", () => {
-    const tools = setup();
-    const tool = tools.get("Agent");
-    const guidance = tool.promptGuidelines.join("\n");
-    const explore = DEFAULT_AGENTS.get("Explore");
-    const generalPurpose = DEFAULT_AGENTS.get("general-purpose");
-
-    expect(explore?.description).toContain("Use it only when the requested deliverable");
-    expect(explore?.description).toContain("plan review");
-    expect(explore?.systemPrompt).toContain("do not perform code or plan reviews");
-    expect(generalPurpose?.description).toContain("reviews, diagnosis, design analysis");
-    expect(guidance).toContain("Choose agents by the requested deliverable");
-    expect(guidance).toContain("even when substantial codebase search is required");
+    expect(desc).toContain(DEFAULT_AGENTS.get("Explore")!.description);
   });
 
   it("compact mode swaps in the short description with one-line type list", () => {
@@ -122,8 +112,8 @@ describe("toolDescriptionMode", () => {
     expect(desc).not.toContain("## Writing the prompt");
     // Type list keeps every agent but only the first sentence of each description.
     expect(desc).toContain("- general-purpose:");
-    expect(desc).toMatch(/^- Explore: [^\n]+ \(Tools:/m);
-    expect(desc).not.toContain(DEFAULT_AGENTS.get("Explore")?.description);
+    expect(desc).toMatch(/^- Explore: Read-only codebase locator[^.]+\. \(Tools:/m);
+    expect(desc).not.toContain(DEFAULT_AGENTS.get("Explore")!.description);
     // The point of the feature: materially smaller than the full version.
     expect(desc.length).toBeLessThan(1600);
   });
@@ -289,11 +279,34 @@ describe("toolDescriptionMode", () => {
     }
   });
 
-  // README:87 promises that disabling scheduling "removes `schedule` from the
-  // `Agent` tool spec (no LLM-context cost)". Only the {{scheduleGuideline}}
-  // TEXT expansion was tested — nothing asserted the schema itself, so the
-  // parameter could keep costing tokens (and stay callable) while the prose
-  // claimed otherwise.
+  describe("routing by deliverable names only available agents", () => {
+    const guidance = (tools: ReturnType<typeof setup>) => (tools.get("Agent").promptGuidelines as string[]).join("\n");
+
+    it("distinguishes locator work from evaluation, regardless of search breadth", () => {
+      const lines = guidance(setup());
+      expect(lines).toContain("Use Explore only to locate");
+      expect(lines).toContain("Use general-purpose for reviews");
+      expect(lines).toContain("even when substantial codebase search is required");
+    });
+
+    it("recommends neither built-in when defaults are disabled", () => {
+      const lines = guidance(setup({ disableDefaultAgents: true }));
+      expect(lines).not.toContain("Explore");
+      expect(lines).not.toContain("general-purpose");
+      expect(lines).toContain("direct tools");
+    });
+
+    it.each([["Explore", "general-purpose"], ["general-purpose", "Explore"]])("omits %s when its file disables it", (disabled, available) => {
+      const tool = setup(undefined, () => {
+        mkdirSync(join(tmpDir, ".pi", "agents"), { recursive: true });
+        writeFileSync(join(tmpDir, ".pi", "agents", `${disabled}.md`), "---\nenabled: false\n---\nbody");
+      }).get("Agent");
+      const visible = [tool.description, ...tool.promptGuidelines].join("\n");
+      expect(visible).toContain(available);
+      expect(visible).not.toContain(disabled);
+    });
+  });
+
   describe("schedulingEnabled gates the schedule parameter", () => {
     const props = (tools: Map<string, any>) =>
       Object.keys(tools.get("Agent").parameters?.properties ?? {});
@@ -422,6 +435,52 @@ describe("toolDescriptionMode", () => {
       const tools = withAgent("narrow", "tools: read, grep");
       const desc: string = tools.get("Agent").description;
       expect(desc).toContain("- narrow: narrow agent. (Tools: read, grep)");
+    });
+  });
+
+  describe("workflowToolExposure picks where the SubagentWorkflow reference lives", () => {
+    it("skill points at the skill instead of carrying the reference", () => {
+      const desc: string = setup({ workflowToolExposure: "skill" }).get("SubagentWorkflow").description;
+      expect(desc).toContain("load the `workflow-authoring` skill (read `");
+      expect(desc).not.toContain("Script body hooks:");
+    });
+
+    it("defaults to inline: the reference in place of the pointer, roster still rendered", () => {
+      // A model can skip the pointer — one did in a manual run — so by default
+      // the reference is in the description it cannot avoid reading.
+      const desc: string = setup().get("SubagentWorkflow").description;
+      expect(desc).not.toContain("Before writing a script, load the `workflow-authoring` skill");
+      expect(desc).toContain("# Workflow authoring reference");
+      expect(desc).toContain("Script body hooks:");
+      expect(desc).toContain("## Resume");
+      // The skill's frontmatter is for pi's loader, not the model.
+      expect(desc).not.toContain("name: workflow-authoring");
+      expect(desc).not.toContain("{{typeList}}");
+      expect(desc).toContain("- general-purpose:");
+    });
+
+    it("deferred carries the inline reference: a pointer would cost a second round trip after the search", () => {
+      const desc: string = setup({ workflowToolExposure: "deferred" }).get("SubagentWorkflow").description;
+      expect(desc).toContain("Script body hooks:");
+      expect(desc).not.toContain("Before writing a script, load the `workflow-authoring` skill");
+    });
+
+    it("inline and deferred tell the model not to load the listed skill they already carry", () => {
+      // pi lists the skill in the system prompt too; without this line a model
+      // read SKILL.md on top of the identical inline body.
+      const lead = "Do not load the `workflow-authoring` skill: its full text follows.";
+      const inline: string = setup().get("SubagentWorkflow").description;
+      const deferred: string = setup({ workflowToolExposure: "deferred" }).get("SubagentWorkflow").description;
+      const skill: string = setup({ workflowToolExposure: "skill" }).get("SubagentWorkflow").description;
+      expect(inline).toContain(`${lead}\n\n# Workflow authoring reference`);
+      expect(deferred).toContain(lead);
+      expect(skill).not.toContain(lead);
+    });
+
+    it("an invalid value is dropped — the inline default", () => {
+      const desc: string = setup({ workflowToolExposure: "both" }).get("SubagentWorkflow").description;
+      expect(desc).toContain("Script body hooks:");
+      expect(desc).not.toContain("Before writing a script, load the `workflow-authoring` skill");
     });
   });
 });

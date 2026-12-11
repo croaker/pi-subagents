@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agent-manager.js";
+import { registerAgents } from "../src/agent-types.js";
 import type { AgentRecord } from "../src/types.js";
 
 vi.mock("../src/agent-runner.js", () => ({
@@ -20,7 +21,7 @@ vi.mock("../src/worktree.js", () => ({
 
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
 import { addUsage } from "../src/usage.js";
-import { isWorktreeIsolationEnabled } from "../src/worktree.js";
+import { createWorktree, isWorktreeIsolationEnabled } from "../src/worktree.js";
 
 const mockPi = {} as any;
 const mockCtx = { cwd: "/tmp" } as any;
@@ -319,6 +320,47 @@ describe("AgentManager — nested runtime propagation", () => {
     expect(manager.getRecord(siblingId)?.status).toBe("queued");
   });
 
+  it("starts a workflow's children regardless of the concurrency pool", async () => {
+    // A workflow bounds its own fan-out. Routing its agents through the session
+    // pool as well would let one run fill it and starve everything else — and
+    // the run itself is not in the pool to be drained behind them.
+    vi.mocked(runAgent).mockImplementation(() => new Promise(() => {}));
+    manager = new AgentManager(undefined, 1);
+
+    const holder = manager.spawn(mockPi, mockCtx, "general-purpose", "holder", {
+      description: "holder",
+      isBackground: true,
+    });
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child",
+      isBackground: true,
+      workflowId: "wf_run1",
+    });
+    // A second top-level background agent still queues — the pool is untouched.
+    const siblingId = manager.spawn(mockPi, mockCtx, "general-purpose", "sibling", {
+      description: "sibling",
+      isBackground: true,
+    });
+
+    expect(manager.getRecord(holder)?.status).toBe("running");
+    expect(manager.getRecord(childId)?.status).toBe("running");
+    expect(manager.getRecord(siblingId)?.status).toBe("queued");
+  });
+
+  it("gives a workflow's child no handle, so nothing can address it", () => {
+    // Same reasoning as a nested child: it is filtered out of every top-level
+    // surface, so a handle would name something unreachable and consume a name
+    // a visible agent could have taken.
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "child", {
+      description: "child",
+      workflowId: "wf_run1",
+    });
+    expect(manager.getRecord(id)?.handle).toBeUndefined();
+
+    const visible = manager.spawn(mockPi, mockCtx, "general-purpose", "mine", { description: "mine" });
+    expect(manager.getRecord(visible)?.handle).toBe("general-purpose");
+  });
+
   it("aborts owned children when the parent settles", async () => {
     let finishParent: ((value: any) => void) | undefined;
     // Children settle on abort, as a real run does when its signal fires.
@@ -357,6 +399,37 @@ describe("AgentManager — nested runtime propagation", () => {
     // The child's own settle path stops the generation below it.
     await manager.getRecord(runningChild)!.promise;
     expect(manager.getRecord(grandchild)?.status).toBe("stopped");
+  });
+
+  // What the runner's child drain reads: one parent's own children, split into
+  // settled and still running.
+  it("waitForChild resolves when one of the parent's children settles, and settledChildren lists it", async () => {
+    let finishChild: ((value: any) => void) | undefined;
+    vi.mocked(runAgent)
+      .mockImplementationOnce(() => new Promise(() => {})) // the parent: still running
+      .mockImplementationOnce(() => new Promise(resolve => { finishChild = resolve; }));
+    manager = new AgentManager();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", { description: "parent", isBackground: true });
+    expect(await manager.waitForChild(parentId)).toBe(false); // nothing to wait for
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, depth: 2, parentAgentId: parentId,
+    });
+    expect(manager.settledChildren(parentId)).toEqual([]);
+    // Startup ending also wakes a waiter (the drain just loops); wait past it.
+    await manager.awaitStartup(childId);
+
+    let woke = false;
+    const waiting = manager.waitForChild(parentId).then(pending => { woke = true; return pending; });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(woke).toBe(false);
+
+    finishChild?.({ responseText: "CHILD_DONE", session: mockSession(), aborted: false, steered: false });
+    expect(await waiting).toBe(true);
+    expect(manager.settledChildren(parentId).map(r => r.id)).toEqual([childId]);
+    expect(manager.getRecord(childId)?.result).toBe("CHILD_DONE");
+    // Another agent's children are not this parent's.
+    expect(manager.settledChildren(childId)).toEqual([]);
   });
 
   it("aborts children spawned during a resumed turn", async () => {
@@ -573,6 +646,59 @@ describe("AgentManager — Bug 3 clearCompleted", () => {
     manager.clearCompleted(true);
     expect(manager.getRecord(id)).toBeDefined();
   });
+
+  // Only the owner can read a nested child's result, so once the owner is gone
+  // an unread child has no reader left to be spared for.
+  it("clearCompleted(true) removes unread nested descendants along with their removed parent", async () => {
+    manager = new AgentManager();
+    resolvedRun();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", {
+      description: "parent",
+      isBackground: true,
+    });
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child",
+      isBackground: true,
+      depth: 2,
+      parentAgentId: parentId,
+    });
+    const grandchildId = manager.spawn(mockPi, mockCtx, "scout", "grandchild", {
+      description: "grandchild",
+      isBackground: true,
+      depth: 3,
+      parentAgentId: childId,
+    });
+    await Promise.all([parentId, childId, grandchildId].map(id => manager.getRecord(id)!.promise));
+    manager.getRecord(parentId)!.resultConsumed = true;
+
+    manager.clearCompleted(true);
+    expect(manager.getRecord(parentId)).toBeUndefined();
+    expect(manager.getRecord(childId)).toBeUndefined();
+    expect(manager.getRecord(grandchildId)).toBeUndefined();
+  });
+
+  it("clearCompleted(true) keeps an unread nested child while its parent stays", async () => {
+    manager = new AgentManager();
+    resolvedRun();
+
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", {
+      description: "parent",
+      isBackground: true,
+    });
+    const childId = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child",
+      isBackground: true,
+      depth: 2,
+      parentAgentId: parentId,
+    });
+    await Promise.all([parentId, childId].map(id => manager.getRecord(id)!.promise));
+
+    // The parent is unread too, so it is spared — and can still collect its child.
+    manager.clearCompleted(true);
+    expect(manager.getRecord(parentId)).toBeDefined();
+    expect(manager.getRecord(childId)).toBeDefined();
+  });
 });
 
 // The manager-level usage hook is the ONE place every assistant message is seen
@@ -640,6 +766,10 @@ describe("AgentManager — the usage hook fires once per assistant message", () 
     // records would bill this session for two messages when one was sent. The
     // double-booking stays — it is what makes a hidden child visible.
     expect(manager.getRecord(parentId)!.lifetimeUsage).toEqual({ input: 20, output: 10, cacheWrite: 0, cost: 0.002 });
+    // `ownUsage` is the figure that is not double-booked: the parent keeps only
+    // its own message, the child only its own — what the fleet list shows.
+    expect(manager.getRecord(parentId)!.ownUsage).toEqual({ input: 10, output: 5, cacheWrite: 0, cost: 0.001 });
+    expect(manager.getRecord(childId)!.ownUsage).toEqual({ input: 10, output: 5, cacheWrite: 0, cost: 0.001 });
   });
 });
 
@@ -664,6 +794,7 @@ describe("AgentManager — lifetime usage + compaction count are eagerly initial
     const record = manager.getRecord(id)!;
 
     expect(record.lifetimeUsage).toEqual({ input: 0, output: 0, cacheWrite: 0, cost: 0 });
+    expect(record.ownUsage).toEqual({ input: 0, output: 0, cacheWrite: 0, cost: 0 });
     expect(record.compactionCount).toBe(0);
 
     manager.abort(id);
@@ -692,6 +823,35 @@ describe("AgentManager — lifetime usage + compaction count are eagerly initial
     expect(manager.getRecord(id)!.lifetimeUsage).toEqual({
       input: 300, output: 130, cacheWrite: 30, cost: 0.03,
     });
+  });
+
+  // The workflow host reads the record inside these hooks to report a running
+  // row's counters (#298), so the record must already include the event.
+  it("updates the record before forwarding a spawn's activity and usage hooks", async () => {
+    manager = new AgentManager();
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, opts: any) => {
+      // A real child does work first; by then spawn() has returned the id.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      opts.onToolActivity?.({ type: "end", toolName: "read" });
+      opts.onAssistantUsage?.({ input: 100, output: 20, cacheWrite: 0, cost: 0 });
+      return { responseText: "done", session: mockSession(), aborted: false, steered: false };
+    });
+    const seen: { toolUses?: number; output?: number }[] = [];
+    let id = "";
+    const read = () => {
+      const record = manager.getRecord(id);
+      seen.push({ toolUses: record?.toolUses, output: record?.lifetimeUsage.output });
+    };
+
+    id = manager.spawn(mockPi, mockCtx, "general-purpose", "test", {
+      description: "test",
+      isBackground: true,
+      onToolActivity: read,
+      onAssistantUsage: read,
+    });
+    await manager.getRecord(id)!.promise;
+
+    expect(seen).toEqual([{ toolUses: 1, output: 0 }, { toolUses: 1, output: 20 }]);
   });
 
   it("onCompaction from runAgent increments record.compactionCount", async () => {
@@ -756,7 +916,119 @@ describe("AgentManager — lifetime usage + compaction count are eagerly initial
     await manager.resume(id, "more");
 
     expect(manager.getRecord(id)!.lifetimeUsage).toEqual({ input: 70, output: 30, cacheWrite: 5, cost: 0.007 });
+    expect(manager.getRecord(id)!.ownUsage).toEqual({ input: 70, output: 30, cacheWrite: 5, cost: 0.007 });
     expect(manager.getRecord(id)!.compactionCount).toBe(1);
+  });
+
+  // #368 — a resumed run is bounded like a spawn, so its outcome must map the
+  // same way: a hard abort is "aborted", a wrap-up is "steered".
+  describe("resume() turn-limit outcome (#368)", () => {
+    async function spawnSettled() {
+      manager = new AgentManager();
+      vi.mocked(runAgent).mockResolvedValue({
+        responseText: "first",
+        session: mockSession() as any,
+        aborted: false,
+        steered: false,
+      });
+      const id = manager.spawn(mockPi, mockCtx, "general-purpose", "test", { description: "test", isBackground: true });
+      await manager.getRecord(id)!.promise;
+      return id;
+    }
+
+    it("hands the record's type, the explicit limit and the turn counter to the runner", async () => {
+      const id = await spawnSettled();
+      vi.mocked(resumeAgent).mockResolvedValue({ text: "second", aborted: false, steered: false });
+      const onTurnEnd = vi.fn();
+
+      await manager.resume(id, "more", undefined, { maxTurns: 3, onTurnEnd });
+
+      const opts = vi.mocked(resumeAgent).mock.calls.at(-1)![2]!;
+      expect(opts.type).toBe("general-purpose");
+      expect(opts.maxTurns).toBe(3);
+      expect(opts.onTurnEnd).toBe(onTurnEnd);
+    });
+
+    it("falls back to the limit the agent was spawned with when the caller passes none", async () => {
+      manager = new AgentManager();
+      vi.mocked(runAgent).mockResolvedValue({ responseText: "first", session: mockSession() as any, aborted: false, steered: false });
+      const id = manager.spawn(mockPi, mockCtx, "general-purpose", "test", {
+        description: "test",
+        isBackground: true,
+        invocation: { maxTurns: 50 },
+      });
+      await manager.getRecord(id)!.promise;
+      vi.mocked(resumeAgent).mockResolvedValue({ text: "second", aborted: false, steered: false });
+
+      await manager.resume(id, "more");
+      expect(vi.mocked(resumeAgent).mock.calls.at(-1)![2]!.maxTurns).toBe(50);
+
+      await (await manager.resume(id, "again", undefined, { isBackground: true }))!.promise;
+      expect(vi.mocked(resumeAgent).mock.calls.at(-1)![2]!.maxTurns).toBe(50);
+    });
+
+    it("inline: abort() reaches the resumed run and the record stays stopped", async () => {
+      const id = await spawnSettled();
+      let runSignal: AbortSignal | undefined;
+      let finish!: () => void;
+      vi.mocked(resumeAgent).mockImplementation((_s, _p, opts) => {
+        runSignal = opts.signal;
+        return new Promise((resolve) => { finish = () => resolve({ text: "partial", aborted: false, steered: false }); });
+      });
+
+      const resumed = manager.resume(id, "more");
+      await new Promise((r) => setTimeout(r, 0));
+      expect(manager.abort(id)).toBe(true);
+      expect(runSignal?.aborted).toBe(true);
+
+      finish();
+      await resumed;
+      expect(manager.getRecord(id)!.status).toBe("stopped");
+      expect(manager.getRecord(id)!.result).toBe("partial");
+    });
+
+    it("inline: a caller signal that is already aborted stops the resume before it runs", async () => {
+      const id = await spawnSettled();
+      let runSignal: AbortSignal | undefined;
+      vi.mocked(resumeAgent).mockImplementation(async (_s, _p, opts) => {
+        runSignal = opts.signal;
+        return { text: "", aborted: false, steered: false };
+      });
+
+      const cancelled = new AbortController();
+      cancelled.abort();
+      await manager.resume(id, "more", cancelled.signal);
+
+      expect(manager.getRecord(id)!.status).toBe("stopped");
+      expect(runSignal?.aborted).toBe(true);
+    });
+
+    it("inline: a steered resume ends steered, an aborted one aborted", async () => {
+      const id = await spawnSettled();
+
+      vi.mocked(resumeAgent).mockResolvedValue({ text: "wrapped", aborted: false, steered: true });
+      await manager.resume(id, "more");
+      expect(manager.getRecord(id)!.status).toBe("steered");
+      expect(manager.getRecord(id)!.result).toBe("wrapped");
+
+      vi.mocked(resumeAgent).mockResolvedValue({ text: "cut", aborted: true, steered: true });
+      await manager.resume(id, "again");
+      expect(manager.getRecord(id)!.status).toBe("aborted");
+      expect(manager.getRecord(id)!.result).toBe("cut");
+    });
+
+    it("background: a steered resume ends steered, an aborted one aborted", async () => {
+      const id = await spawnSettled();
+
+      vi.mocked(resumeAgent).mockResolvedValue({ text: "wrapped", aborted: false, steered: true });
+      await (await manager.resume(id, "more", undefined, { isBackground: true }))!.promise;
+      expect(manager.getRecord(id)!.status).toBe("steered");
+
+      vi.mocked(resumeAgent).mockResolvedValue({ text: "cut", aborted: true, steered: true });
+      await (await manager.resume(id, "again", undefined, { isBackground: true }))!.promise;
+      expect(manager.getRecord(id)!.status).toBe("aborted");
+      expect(manager.getRecord(id)!.result).toBe("cut");
+    });
   });
 });
 
@@ -770,21 +1042,302 @@ describe("AgentManager — isolation: worktree fails loud, no silent fallback", 
     manager?.dispose();
   });
 
-  it("spawn() throws when createWorktree returns undefined; no orphan record left behind", async () => {
+  it("awaitStartup rejects when createWorktree returns undefined; no orphan record left behind", async () => {
+    // The failure is async now — the repo copy is an awaited git call — so it
+    // arrives through awaitStartup instead of a throw out of spawn(). Everything
+    // observable about it is unchanged: same message, nothing runs, no record.
     const { createWorktree } = await import("../src/worktree.js");
-    vi.mocked(createWorktree).mockReturnValueOnce(undefined);
+    vi.mocked(createWorktree).mockResolvedValueOnce(undefined);
     vi.mocked(runAgent).mockClear();
 
     manager = new AgentManager();
-    expect(() => manager.spawn(mockPi, mockCtx, "general-purpose", "test", {
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "test", {
       description: "test",
       isolation: "worktree",
-    })).toThrow(/isolation: "worktree"/);
+    });
+    await expect(manager.awaitStartup(id)).rejects.toThrow(/isolation: "worktree"/);
 
     // Cleaned up — no orphan in listAgents()
     expect(manager.listAgents()).toEqual([]);
     // runAgent never invoked — strict, no silent fallback
     expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("a foreground spawn surfaces the same failure by rejecting spawnAndWait", async () => {
+    // The other half of the strict contract: the top-level Agent tool awaits
+    // this call and reports failure by letting the throw out of execute.
+    const { createWorktree } = await import("../src/worktree.js");
+    vi.mocked(createWorktree).mockResolvedValueOnce(undefined);
+    vi.mocked(runAgent).mockClear();
+
+    manager = new AgentManager();
+    await expect(manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "test", {
+      description: "test",
+      isolation: "worktree",
+    })).rejects.toThrow(/isolation: "worktree"/);
+
+    expect(manager.listAgents()).toEqual([]);
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("never builds a worktree for a reopened conversation", async () => {
+    // As in Claude Code: a fresh copy of HEAD would not hold the earlier run's
+    // edits, so a reopen runs where it is started instead.
+    const { createWorktree } = await import("../src/worktree.js");
+    vi.mocked(createWorktree).mockClear();
+    vi.mocked(runAgent).mockResolvedValue({ responseText: "done", session: mockSession(), aborted: false, steered: false } as never);
+
+    manager = new AgentManager();
+    await manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "continue", {
+      description: "reopen",
+      isolation: "worktree",
+      resumeSessionFile: "/sessions/child.jsonl",
+    });
+
+    expect(createWorktree).not.toHaveBeenCalled();
+    expect(vi.mocked(runAgent).mock.lastCall![3].cwd).toBeUndefined();
+  });
+
+  it("a QUEUED foreground spawn rejects spawnAndWait too, not just the immediate one (#179)", async () => {
+    // A queued start fails at drain time, when nobody awaits `startups`, so the
+    // failure lands on the record. spawnAndWait must still throw it — otherwise
+    // queue pressure decides whether the Agent tool call is marked failed.
+    const { createWorktree } = await import("../src/worktree.js");
+    vi.mocked(createWorktree).mockResolvedValueOnce(undefined);
+    let resolveRun!: (v: unknown) => void;
+    vi.mocked(runAgent).mockClear();
+    vi.mocked(runAgent).mockImplementationOnce(() => new Promise((res) => { resolveRun = res as (v: unknown) => void; }));
+
+    manager = new AgentManager();
+    manager.setMaxConcurrentForeground(1);
+    const blocker = manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "blocker", { description: "blocker" });
+    const queued = manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "test", {
+      description: "test",
+      isolation: "worktree",
+    });
+    expect(manager.listAgents().find(r => r.description === "test")?.status).toBe("queued");
+
+    resolveRun({ responseText: "done", session: mockSession(), aborted: false, steered: false });
+    await blocker;
+    await expect(queued).rejects.toThrow(/isolation: "worktree"/);
+    expect(runAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the concurrency slot accounting straight while the worktree is being created", async () => {
+    // The slot is claimed before the awaited copy, so drainQueue can't read a
+    // stale runningBackground and start every queued agent at once — and it is
+    // given back if the copy fails, or the queue would be stuck forever.
+    const { createWorktree } = await import("../src/worktree.js");
+    let releaseCopy!: () => void;
+    vi.mocked(createWorktree).mockImplementationOnce(
+      () => new Promise(resolve => { releaseCopy = () => resolve(undefined); }),
+    );
+    vi.mocked(runAgent).mockClear();
+    resolvedRun();
+
+    manager = new AgentManager(undefined, 1);
+    const slowId = manager.spawn(mockPi, mockCtx, "X", "slow", {
+      description: "slow", isBackground: true, isolation: "worktree",
+    });
+    const queuedId = manager.spawn(mockPi, mockCtx, "X", "queued", {
+      description: "queued", isBackground: true,
+    });
+
+    // The slot is taken while the copy is still in flight.
+    expect(manager.getRecord(queuedId)!.status).toBe("queued");
+    expect(runAgent).not.toHaveBeenCalled();
+
+    releaseCopy();
+    await expect(manager.awaitStartup(slowId)).rejects.toThrow(/isolation: "worktree"/);
+    await manager.getRecord(queuedId)!.promise;
+
+    // Slot released on failure — the queued agent got to run.
+    expect(runAgent).toHaveBeenCalledTimes(1);
+    expect(manager.getRecord(queuedId)!.status).toBe("completed");
+  });
+
+  it("keeps a structured payload parseable when the worktree note is appended", async () => {
+    // `record.result` is prose for a reader and picks up a branch note on the
+    // way out. A schema'd payload living in the same field would stop parsing
+    // for every `agent({ schema, isolation: "worktree" })` call.
+    const { createWorktree, cleanupWorktree } = await import("../src/worktree.js");
+    const wt = { path: "/wt/a", branch: "pi-agent-a", baseSha: "abc", workPath: "/wt/a" };
+    vi.mocked(createWorktree).mockResolvedValueOnce(wt as never);
+    vi.mocked(cleanupWorktree).mockReturnValueOnce({ hasChanges: true, branch: "pi-agent-a" } as never);
+    vi.mocked(runAgent).mockResolvedValue({
+      responseText: "I edited two files",
+      session: mockSession(),
+      aborted: false,
+      steered: false,
+      structuredJson: '{"answer":"42"}',
+    } as never);
+
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "X", "go", {
+      description: "go", isBackground: true, isolation: "worktree",
+    });
+    await manager.awaitStartup(id);
+    await vi.waitFor(() => expect(manager.getRecord(id)!.status).toBe("completed"));
+
+    const record = manager.getRecord(id)!;
+    expect(JSON.parse(record.structuredJson!)).toEqual({ answer: "42" });
+    // The note still reaches the prose, which is where a human reads it.
+    expect(record.result).toContain("Changes saved to branch");
+  });
+
+  it("a stop that lands during the copy discards the worktree instead of running", async () => {
+    // Window that did not exist when creation was synchronous: abort() can mark
+    // the record stopped while the repo is still being copied.
+    const { createWorktree, cleanupWorktree } = await import("../src/worktree.js");
+    let releaseCopy!: () => void;
+    const wt = { path: "/wt/copy", branch: "pi-agent-x", baseSha: "abc", workPath: "/wt/copy" };
+    vi.mocked(createWorktree).mockImplementationOnce(
+      () => new Promise(resolve => { releaseCopy = () => resolve(wt); }),
+    );
+    vi.mocked(cleanupWorktree).mockClear();
+    vi.mocked(runAgent).mockClear();
+    resolvedRun();
+
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "X", "stopped", {
+      description: "stopped", isBackground: true, isolation: "worktree",
+    });
+    expect(manager.abort(id)).toBe(true);
+
+    releaseCopy();
+    await manager.awaitStartup(id);
+
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(cleanupWorktree).toHaveBeenCalledWith(mockPi, "/tmp", wt, "stopped");
+    expect(manager.getRecord(id)!.status).toBe("stopped");
+  });
+});
+
+// The worktree is committed to a branch and deleted inside the settle path, so
+// a caller holding the finished record can no longer see what the child wrote.
+// `onBeforeWorktreeCleanup` is the one window where it still exists — a workflow
+// `gate` runs there, and a gate pointed at the wrong tree is worse than none.
+describe("AgentManager — onBeforeWorktreeCleanup", () => {
+  let manager: AgentManager;
+  const wt = { path: "/wt/copy", branch: "pi-agent-x", baseSha: "abc", workPath: "/wt/copy" };
+
+  /** Records call order across the hook and the (mocked) cleanup. */
+  async function trace() {
+    const { createWorktree, cleanupWorktree } = await import("../src/worktree.js");
+    const order: string[] = [];
+    vi.mocked(createWorktree).mockResolvedValue(wt);
+    vi.mocked(cleanupWorktree).mockReset();
+    vi.mocked(cleanupWorktree).mockImplementation(async () => {
+      order.push("cleanup");
+      return { hasChanges: false };
+    });
+    return { order, cleanupWorktree: vi.mocked(cleanupWorktree) };
+  }
+
+  afterEach(async () => {
+    manager?.dispose();
+    const { createWorktree, cleanupWorktree } = await import("../src/worktree.js");
+    vi.mocked(createWorktree).mockReset();
+    vi.mocked(cleanupWorktree).mockReset();
+    vi.mocked(cleanupWorktree).mockImplementation(async () => ({ hasChanges: false }));
+  });
+
+  it("fires with the worktree path, before the worktree is cleaned up", async () => {
+    const { order } = await trace();
+    resolvedRun();
+    const seen: string[] = [];
+
+    manager = new AgentManager();
+    await manager.spawnAndWait(mockPi, mockCtx, "X", "test", {
+      description: "test",
+      isolation: "worktree",
+      onBeforeWorktreeCleanup: async (path) => {
+        order.push("hook");
+        seen.push(path);
+      },
+    });
+
+    expect(seen).toEqual(["/wt/copy"]);
+    // Order is the whole point: after cleanup the path is a branch, not a tree.
+    expect(order).toEqual(["hook", "cleanup"]);
+  });
+
+  it("cleans up anyway when the hook throws", async () => {
+    const { order } = await trace();
+    resolvedRun();
+
+    manager = new AgentManager();
+    const { record } = await manager.spawnAndWait(mockPi, mockCtx, "X", "test", {
+      description: "test",
+      isolation: "worktree",
+      onBeforeWorktreeCleanup: async () => {
+        order.push("hook");
+        throw new Error("gate blew up");
+      },
+    });
+
+    // A hook that fails must not leak a worktree, and must not fail the agent.
+    expect(order).toEqual(["hook", "cleanup"]);
+    expect(record.status).toBe("completed");
+  });
+
+  it("does not fire on the error path, which still cleans up", async () => {
+    const { order } = await trace();
+    vi.mocked(runAgent).mockRejectedValue(new Error("boom"));
+
+    manager = new AgentManager();
+    const { record } = await manager.spawnAndWait(mockPi, mockCtx, "X", "test", {
+      description: "test",
+      isolation: "worktree",
+      onBeforeWorktreeCleanup: async () => {
+        order.push("hook");
+      },
+    });
+
+    expect(order).toEqual(["cleanup"]);
+    expect(record.status).toBe("error");
+  });
+
+  it("does not fire for a stop that lands while the repo is still being copied", async () => {
+    // That path discards a worktree the child never wrote in, so there is
+    // nothing to inspect and nothing may delay the discard.
+    const { createWorktree } = await import("../src/worktree.js");
+    const { order } = await trace();
+    let releaseCopy!: () => void;
+    vi.mocked(createWorktree).mockImplementationOnce(
+      () => new Promise(resolve => { releaseCopy = () => resolve(wt); }),
+    );
+    resolvedRun();
+
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "X", "stopped", {
+      description: "stopped",
+      isBackground: true,
+      isolation: "worktree",
+      onBeforeWorktreeCleanup: async () => {
+        order.push("hook");
+      },
+    });
+    expect(manager.abort(id)).toBe(true);
+    releaseCopy();
+    await manager.awaitStartup(id);
+
+    expect(order).toEqual(["cleanup"]);
+  });
+
+  it("does not fire for an agent that has no worktree", async () => {
+    const { order } = await trace();
+    resolvedRun();
+
+    manager = new AgentManager();
+    await manager.spawnAndWait(mockPi, mockCtx, "X", "test", {
+      description: "test",
+      onBeforeWorktreeCleanup: async () => {
+        order.push("hook");
+      },
+    });
+
+    expect(order).toEqual([]);
   });
 });
 
@@ -817,14 +1370,18 @@ describe("AgentManager — worktreeIsolation: false refuses worktrees", () => {
 
   it("does not mask a genuine worktree failure while enabled", async () => {
     const { createWorktree } = await import("../src/worktree.js");
-    vi.mocked(createWorktree).mockReturnValueOnce(undefined);
+    vi.mocked(createWorktree).mockResolvedValueOnce(undefined);
     vi.mocked(isWorktreeIsolationEnabled).mockReturnValue(true);
 
     manager = new AgentManager();
-    expect(() => manager.spawn(mockPi, mockCtx, "general-purpose", "test", {
+    // The refusal above is silent, but a real failure still surfaces — through
+    // awaitStartup rather than a throw out of spawn(), since the repo copy is
+    // an awaited git call.
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "test", {
       description: "test",
       isolation: "worktree",
-    })).toThrow(/isolation: "worktree"/);
+    });
+    await expect(manager.awaitStartup(id)).rejects.toThrow(/isolation: "worktree"/);
   });
 });
 
@@ -880,7 +1437,7 @@ describe("AgentManager — SpawnOptions.cwd passthrough (#96)", () => {
 
   it("cwd + isolation: worktree — worktree created FROM cwd, session runs at the copy's workPath, cleanup targets cwd's repo", async () => {
     const { createWorktree, cleanupWorktree } = await import("../src/worktree.js");
-    vi.mocked(createWorktree).mockReturnValueOnce({
+    vi.mocked(createWorktree).mockResolvedValueOnce({
       path: "/wt/copy", branch: "pi-agent-x", baseSha: "abc", workPath: "/wt/copy/packages/api",
     });
     resolvedRun();
@@ -891,16 +1448,19 @@ describe("AgentManager — SpawnOptions.cwd passthrough (#96)", () => {
       cwd: "/",
       isolation: "worktree",
     });
+    // The run only exists once the copy does — the agent is not running when
+    // spawn() returns under worktree isolation.
+    await manager.awaitStartup(id);
     await manager.getRecord(id)!.promise;
 
-    expect(createWorktree).toHaveBeenCalledWith("/", id);
+    expect(createWorktree).toHaveBeenCalledWith(mockPi, "/", id);
     // Worktree wins for the working dir — at workPath, so subdirectory scoping
     // survives isolation. Config still anchored to the parent.
     expect(runAgent).toHaveBeenCalledWith(
       mockCtx, "general-purpose", "test",
       expect.objectContaining({ cwd: "/wt/copy/packages/api", configCwd: "/tmp", worktreeBase: "/" }),
     );
-    expect(cleanupWorktree).toHaveBeenCalledWith("/", expect.anything(), "test");
+    expect(cleanupWorktree).toHaveBeenCalledWith(mockPi, "/", expect.anything(), "test");
   });
 
   it("plain worktree (no cwd) keeps the historical root working dir even when workPath differs", async () => {
@@ -908,7 +1468,7 @@ describe("AgentManager — SpawnOptions.cwd passthrough (#96)", () => {
     // the copied subdir. Without SpawnOptions.cwd the agent must stay at the
     // copy's root — moving it would also move .pi config discovery.
     const { createWorktree } = await import("../src/worktree.js");
-    vi.mocked(createWorktree).mockReturnValueOnce({
+    vi.mocked(createWorktree).mockResolvedValueOnce({
       path: "/wt/copy", branch: "pi-agent-x", baseSha: "abc", workPath: "/wt/copy/sub/dir",
     });
     vi.mocked(runAgent).mockClear();
@@ -919,6 +1479,7 @@ describe("AgentManager — SpawnOptions.cwd passthrough (#96)", () => {
       description: "test",
       isolation: "worktree",
     });
+    await manager.awaitStartup(id);
     await manager.getRecord(id)!.promise;
 
     const opts = vi.mocked(runAgent).mock.lastCall![3];
@@ -938,6 +1499,23 @@ describe("AgentManager — SpawnOptions.cwd passthrough (#96)", () => {
     await manager.getRecord(id)!.promise;
 
     expect(vi.mocked(runAgent).mock.lastCall![3].worktreeBase).toBeUndefined();
+  });
+
+  it("passes `workflow` to the runner exactly when the spawn carries a workflowId", async () => {
+    vi.mocked(runAgent).mockClear();
+    resolvedRun();
+
+    manager = new AgentManager();
+    const owned = manager.spawn(mockPi, mockCtx, "general-purpose", "test", {
+      description: "test",
+      workflowId: "wf_abc123",
+    });
+    await manager.getRecord(owned)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall![3].workflow).toBe(true);
+
+    const plain = manager.spawn(mockPi, mockCtx, "general-purpose", "test", { description: "test" });
+    await manager.getRecord(plain)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall![3].workflow).toBe(false);
   });
 
   it("relative cwd throws immediately; no orphan record", () => {
@@ -1478,7 +2056,7 @@ describe("AgentManager — drainQueue failure handling", () => {
         });
       }),
     );
-    vi.mocked(createWorktree).mockReturnValueOnce(undefined); // "not a git repo"
+    vi.mocked(createWorktree).mockResolvedValueOnce(undefined); // "not a git repo"
 
     const firstId = manager.spawn(mockPi, mockCtx, "X", "first", { description: "first", isBackground: true });
     const boomId = manager.spawn(mockPi, mockCtx, "X", "boom", {
@@ -1586,6 +2164,40 @@ describe("AgentManager — pendingSteers flush", () => {
     expect(record.pendingSteers).toBeUndefined();
   });
 
+  // The viewers, an @handle and the RPC all steer through the manager and none
+  // of them emits the lifecycle event itself — this callback is the one place
+  // `subagents:steered` comes from for every path except the tool.
+  it("fires onSteered for a queued and a delivered steer, never for a refused one", async () => {
+    const steer = vi.fn().mockResolvedValue(undefined);
+    let createSession: (() => void) | undefined;
+    let finish: (() => void) | undefined;
+    vi.mocked(runAgent).mockImplementation((_ctx: any, _type: any, _prompt: any, opts: any) =>
+      new Promise<any>(resolve => {
+        createSession = () => opts.onSessionCreated?.({ steer, dispose: vi.fn() });
+        finish = () => resolve({ responseText: "ok", session: mockSession(), aborted: false, steered: false });
+      }),
+    );
+
+    const onSteered = vi.fn();
+    manager = new AgentManager(undefined, undefined, undefined, undefined, undefined, onSteered);
+    const id = manager.spawn(mockPi, mockCtx, "X", "p", { description: "p", isBackground: true });
+    const record = manager.getRecord(id)!;
+
+    expect(manager.steer(id, "before session")).toBe(true);
+    expect(onSteered).toHaveBeenLastCalledWith(record, "before session");
+
+    createSession!();
+    expect(manager.steer(id, "live")).toBe(true);
+    expect(steer).toHaveBeenLastCalledWith("live");
+    expect(onSteered).toHaveBeenLastCalledWith(record, "live");
+    expect(onSteered).toHaveBeenCalledTimes(2);
+
+    finish!();
+    await record.promise;
+    expect(manager.steer(id, "too late")).toBe(false);
+    expect(onSteered).toHaveBeenCalledTimes(2);
+  });
+
   it("a steer that rejects does not fail the run", async () => {
     const steer = vi.fn().mockRejectedValue(new Error("session closed"));
     let release: (() => void) | undefined;
@@ -1668,6 +2280,36 @@ describe("AgentManager — waitForAll", () => {
     await expect(manager.waitForAll()).resolves.toBeUndefined();
   });
 
+  it("waits for an agent whose worktree is still being created", async () => {
+    // The startup gap: the record is "running" but has no `.promise` yet,
+    // because the repo copy is an awaited git call. Waiting only on `.promise`
+    // would let a `/wait` return before the agent had run at all.
+    const { createWorktree } = await import("../src/worktree.js");
+    let releaseCopy!: () => void;
+    vi.mocked(createWorktree).mockImplementationOnce(
+      () => new Promise(resolve => {
+        releaseCopy = () => resolve({ path: "/wt/copy", branch: "b", baseSha: "abc", workPath: "/wt/copy" });
+      }),
+    );
+    vi.mocked(runAgent).mockClear();
+    resolvedRun();
+
+    manager = new AgentManager();
+    manager.spawn(mockPi, mockCtx, "X", "copying", {
+      description: "copying", isBackground: true, isolation: "worktree",
+    });
+
+    let settled = false;
+    const all = manager.waitForAll().then(() => { settled = true; });
+    await new Promise(r => setImmediate(r));
+    expect(settled, "waitForAll resolved while the worktree was still being created").toBe(false);
+    expect(runAgent).not.toHaveBeenCalled();
+
+    releaseCopy();
+    await all;
+    expect(runAgent).toHaveBeenCalledTimes(1);
+  });
+
   it("does not reject when an agent fails", async () => {
     // allSettled, not all — one failing agent must not leave the caller hanging
     // on a rejection it never asked for.
@@ -1677,6 +2319,99 @@ describe("AgentManager — waitForAll", () => {
 
     await expect(manager.waitForAll()).resolves.toBeUndefined();
     expect(manager.getRecord(id)?.status).toBe("error");
+  });
+
+  it("waits for an inline resume without spinning on the settled spawn promise", async () => {
+    // An inline resume marks the record "running" but leaves `record.promise`
+    // pointing at the spawn's, long settled. Awaiting that resolves in a
+    // microtask, so the loop never yields: the resume's own I/O cannot run, the
+    // record never leaves "running", and the process pins a core forever. A
+    // workflow `agent({ resume })` in print mode hits this on exit.
+    manager = new AgentManager();
+    vi.mocked(runAgent).mockResolvedValue({
+      responseText: "first", session: mockSession(), aborted: false, steered: false,
+    });
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "test", { description: "test", isBackground: true });
+    await manager.getRecord(id)!.promise;
+
+    // Settles on a timer: unreachable while the event loop is starved.
+    vi.mocked(resumeAgent).mockImplementation(() =>
+      new Promise(resolve => setTimeout(() => resolve({ text: "second", aborted: false, steered: false }), 5)),
+    );
+    const resumed = manager.resume(id, "more");
+    expect(manager.getRecord(id)?.status).toBe("running");
+
+    // A spinning loop would hang the test past vitest's own timeout (which a
+    // starved event loop cannot fire), so bound the passes and fail loudly.
+    let passes = 0;
+    const drain = vi.spyOn(manager as unknown as { drainQueue: () => void }, "drainQueue");
+    drain.mockImplementation(() => {
+      if (++passes > 1000) throw new Error("waitForAll spun without yielding");
+    });
+
+    await manager.waitForAll();
+    expect(manager.getRecord(id)?.status).toBe("completed");
+    await resumed;
+    expect(passes).toBeLessThan(10);
+  });
+
+  it("an inline resume's record.promise is the in-flight run, settling only once the record is terminal", async () => {
+    // What `get_subagent_result` with `wait` awaits (index.ts, nested-tools.ts):
+    // on the spawn's settled promise it returned mid-resume with a running record.
+    manager = new AgentManager();
+    vi.mocked(runAgent).mockResolvedValue({
+      responseText: "first", session: mockSession(), aborted: false, steered: false,
+    });
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "test", { description: "test", isBackground: true });
+    const record = manager.getRecord(id)!;
+    const spawnPromise = record.promise;
+    await spawnPromise;
+
+    let finish!: () => void;
+    vi.mocked(resumeAgent).mockImplementation(() =>
+      new Promise(resolve => { finish = () => resolve({ text: "second", aborted: false, steered: false }); }),
+    );
+    const resumed = manager.resume(id, "more");
+    const waiting = record.promise;
+    expect(waiting).not.toBe(spawnPromise);
+
+    let woke = false;
+    const waiter = waiting!.then(() => { woke = true; expect(record.status).toBe("completed"); });
+    await new Promise(r => setImmediate(r));
+    expect(woke, "the wait returned while the resume was still running").toBe(false);
+
+    finish();
+    await waiter;
+    expect(record.result).toBe("second");
+    await resumed;
+  });
+});
+
+describe("AgentManager — dispose prunes worktree repos", () => {
+  it("prunes the process cwd and every repo a worktree was created from", async () => {
+    // Pruning needs pi (the git call is async now), so it is handed in at
+    // dispose. A manager disposed without one just skips it.
+    const { createWorktree, pruneWorktrees } = await import("../src/worktree.js");
+    vi.mocked(createWorktree).mockResolvedValueOnce({
+      path: "/wt/copy", branch: "b", baseSha: "abc", workPath: "/wt/copy",
+    });
+    vi.mocked(pruneWorktrees).mockClear().mockResolvedValue(undefined);
+    resolvedRun();
+
+    const manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "X", "p", {
+      description: "p", cwd: "/", isolation: "worktree",
+    });
+    await manager.awaitStartup(id);
+    await manager.getRecord(id)!.promise;
+
+    manager.dispose();
+    expect(pruneWorktrees).not.toHaveBeenCalled();
+
+    manager.dispose(mockPi);
+    expect(pruneWorktrees).toHaveBeenCalledWith(mockPi, process.cwd());
+    // The caller-supplied cwd's repo too — that is where its worktree lived.
+    expect(pruneWorktrees).toHaveBeenCalledWith(mockPi, "/");
   });
 });
 
@@ -1773,6 +2508,31 @@ describe("AgentManager — background resume", () => {
     // Internal record bookkeeping still runs alongside the forwarded callbacks.
     expect(manager.getRecord(id)!.toolUses).toBe(1);
     expect(manager.getRecord(id)!.lifetimeUsage).toEqual({ input: 5, output: 3, cacheWrite: 0, cost: 0 });
+    expect(manager.getRecord(id)!.ownUsage).toEqual({ input: 5, output: 3, cacheWrite: 0, cost: 0 });
+  });
+
+  // As on spawn: a resumed workflow row is reported from inside these hooks.
+  it.each([
+    ["foreground", false],
+    ["background", true],
+  ])("updates the record before forwarding a %s resume's activity and usage hooks", async (_mode, isBackground) => {
+    manager = new AgentManager();
+    const id = await spawnSettled(manager);
+    vi.mocked(resumeAgent).mockImplementation(async (_session, _prompt, opts: any) => {
+      opts.onToolActivity?.({ type: "end", toolName: "grep" });
+      opts.onAssistantUsage?.({ input: 5, output: 3, cacheWrite: 0, cost: 0 });
+      return { text: "ok" };
+    });
+    const seen: { toolUses: number; output: number }[] = [];
+    const read = () => {
+      const record = manager.getRecord(id)!;
+      seen.push({ toolUses: record.toolUses, output: record.lifetimeUsage.output });
+    };
+
+    const record = await manager.resume(id, "go", undefined, { isBackground, onToolActivity: read, onAssistantUsage: read });
+    await record?.promise;
+
+    expect(seen).toEqual([{ toolUses: 1, output: 0 }, { toolUses: 1, output: 3 }]);
   });
 
   it("queues a background resume when the concurrency pool is full", async () => {
@@ -2034,5 +2794,328 @@ describe("AgentManager — names as additive aliases", () => {
     await manager.getRecord(id)!.promise;
 
     expect(manager.getRecord(id)!.sessionFile).toBeUndefined();
+  });
+});
+
+describe("AgentManager — effective model and thinking write-back", () => {
+  let manager: AgentManager;
+
+  afterEach(() => {
+    manager?.dispose?.();
+    vi.restoreAllMocks();
+  });
+
+  /** Run a spawn whose session reports the given runtime model/level. */
+  async function spawnWithSession(
+    invocation: AgentRecord["invocation"],
+    runtime: { model?: { provider: string; id: string; name?: string }; thinkingLevel?: string },
+  ): Promise<AgentRecord> {
+    vi.mocked(runAgent).mockImplementation(async (_ctx: any, _type: any, _prompt: any, options: any) => {
+      options.onSessionCreated?.({ dispose: vi.fn(), ...runtime });
+      return { responseText: "done", session: mockSession(), aborted: false, steered: false } as any;
+    });
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "Explore", "go", {
+      description: "go",
+      isBackground: true,
+      invocation,
+    });
+    await manager.getRecord(id)!.promise;
+    return manager.getRecord(id)!;
+  }
+
+  it("relabels the record with the model the session actually runs", async () => {
+    const record = await spawnWithSession(
+      { modelName: "pre-session", modelId: "pre/session", thinking: "high" },
+      { model: { provider: "anthropic", id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" }, thinkingLevel: "high" },
+    );
+
+    expect(record.invocation).toMatchObject({
+      modelName: "sonnet 4.6",
+      modelId: "anthropic/claude-sonnet-4-6",
+      thinking: "high",
+    });
+  });
+
+  it("keeps the requested level when pi clamps it to what the model supports", async () => {
+    const record = await spawnWithSession(
+      { thinking: "max" },
+      { model: { provider: "anthropic", id: "claude-haiku-4-5" }, thinkingLevel: "high" },
+    );
+
+    expect(record.invocation!.thinking).toBe("high");
+    expect(record.invocation!.requestedThinking).toBe("max");
+  });
+
+  it("records no request when the level was honored", async () => {
+    const record = await spawnWithSession(
+      { thinking: "high" },
+      { model: { provider: "anthropic", id: "claude-haiku-4-5" }, thinkingLevel: "high" },
+    );
+
+    expect(record.invocation!.requestedThinking).toBeUndefined();
+  });
+
+  it("does not overwrite a request the agent file already overrode", async () => {
+    // Frontmatter pinned `low` over a caller's `max`, then the model clamped it
+    // again. The caller asked for `max` — that is what the surfaces must say,
+    // not the intermediate value frontmatter chose.
+    const record = await spawnWithSession(
+      { thinking: "low", requestedThinking: "max" },
+      { model: { provider: "anthropic", id: "claude-haiku-4-5" }, thinkingLevel: "minimal" },
+    );
+
+    expect(record.invocation!.thinking).toBe("minimal");
+    expect(record.invocation!.requestedThinking).toBe("max");
+  });
+
+  it("gives a spawn that carried no invocation one to display", async () => {
+    // Cross-extension RPC and `@handle` spawns pass none, and used to render no
+    // metadata at all.
+    const record = await spawnWithSession(
+      undefined,
+      { model: { provider: "openai-codex", id: "gpt-5.6-sol" }, thinkingLevel: "xhigh" },
+    );
+
+    expect(record.invocation).toEqual({
+      modelName: "gpt-5.6-sol",
+      modelId: "openai-codex/gpt-5.6-sol",
+      thinking: "xhigh",
+    });
+  });
+
+  it("keeps the requested level when the session reports no level of its own", async () => {
+    // An older pi or a stubbed session degrades to "nothing to say about the
+    // level", which must not read as "no level" on every surface.
+    const record = await spawnWithSession(
+      { thinking: "max" },
+      { model: { provider: "anthropic", id: "claude-haiku-4-5" } },
+    );
+
+    expect(record.invocation!.thinking).toBe("max");
+    expect(record.invocation!.requestedThinking).toBeUndefined();
+    expect(record.invocation!.modelName).toBe("claude-haiku-4-5");
+  });
+
+  it("leaves the invocation alone when the session reports no model", async () => {
+    const record = await spawnWithSession({ thinking: "max" }, {});
+
+    expect(record.invocation).toEqual({ thinking: "max" });
+  });
+});
+
+// Frontmatter is authoritative (README "Frontmatter is authoritative"): the
+// agent file's `isolation:` must hold on every spawn path. Only the Agent tool
+// and nested tools resolve it before calling the manager; `@handle` mentions
+// pass none, and RPC spawns forward only their caller's value. Workflow
+// children follow Claude Code instead: only the script's option decides.
+describe("AgentManager — the agent file's `isolation` wins over the spawn option", () => {
+  let manager: AgentManager;
+  const wt = { path: "/wt/a", branch: "pi-agent-a", baseSha: "abc", workPath: "/wt/a" };
+
+  function spawnAs(
+    fileIsolation: "worktree" | "off" | undefined,
+    optionIsolation: "worktree" | undefined,
+    { type = "walled", workflowId }: { type?: string; workflowId?: string } = {},
+  ) {
+    registerAgents(new Map([["walled", { name: "walled", isolation: fileIsolation } as any]]));
+    vi.mocked(createWorktree).mockReset();
+    vi.mocked(createWorktree).mockResolvedValue(wt as never);
+    resolvedRun();
+    manager = new AgentManager();
+    return manager.spawn(mockPi, mockCtx, type, "go", {
+      description: "go",
+      isBackground: true,
+      ...(optionIsolation !== undefined ? { isolation: optionIsolation } : {}),
+      ...(workflowId !== undefined ? { workflowId } : {}),
+    });
+  }
+
+  afterEach(() => {
+    manager?.dispose();
+    registerAgents(new Map());
+    vi.mocked(isWorktreeIsolationEnabled).mockReturnValue(true);
+  });
+
+  it("isolation: worktree in the file applies when the spawn omits it, and tags the record", async () => {
+    const id = spawnAs("worktree", undefined);
+    await manager.awaitStartup(id);
+
+    expect(createWorktree).toHaveBeenCalledTimes(1);
+    expect(manager.getRecord(id)!.worktree).toEqual(wt);
+    // The widget's "worktree" tag reads the invocation snapshot, which only
+    // the Agent tool used to seed.
+    expect(manager.getRecord(id)!.invocation?.isolation).toBe("worktree");
+  });
+
+  it("isolation: off in the file refuses a spawn's isolation: worktree", async () => {
+    const id = spawnAs("off", "worktree");
+    await manager.awaitStartup(id);
+
+    expect(createWorktree).not.toHaveBeenCalled();
+    expect(manager.getRecord(id)!.worktree).toBeUndefined();
+  });
+
+  it("the spawn option decides when the file leaves isolation unset", async () => {
+    const id = spawnAs(undefined, "worktree");
+    await manager.awaitStartup(id);
+
+    expect(createWorktree).toHaveBeenCalledTimes(1);
+  });
+
+  it("the project switch still refuses a file's isolation: worktree", async () => {
+    vi.mocked(isWorktreeIsolationEnabled).mockReturnValue(false);
+    const id = spawnAs("worktree", undefined);
+    await manager.awaitStartup(id);
+
+    expect(createWorktree).not.toHaveBeenCalled();
+  });
+
+  it("an unregistered type keeps the spawn option", async () => {
+    const id = spawnAs("off", "worktree", { type: "not-registered" });
+    await manager.awaitStartup(id);
+
+    expect(createWorktree).toHaveBeenCalledTimes(1);
+  });
+
+  // Claude Code's workflow agent() reads only the script's `isolation`.
+  it("a workflow child ignores the file's isolation: worktree when the script omits it", async () => {
+    const id = spawnAs("worktree", undefined, { workflowId: "wf-1" });
+    await manager.awaitStartup(id);
+
+    expect(createWorktree).not.toHaveBeenCalled();
+  });
+
+  it("a workflow child gets the script's isolation: worktree despite the file's isolation: off", async () => {
+    const id = spawnAs("off", "worktree", { workflowId: "wf-1" });
+    await manager.awaitStartup(id);
+
+    expect(createWorktree).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("AgentManager — waitForSettled (#443)", () => {
+  let manager: AgentManager;
+  afterEach(() => manager?.dispose());
+
+  /**
+   * The parent ends as soon as it is aborted. The child is inside a tool call
+   * that ignores the abort — a write in progress — and finishes only when the
+   * test opens its gate.
+   */
+  function parentAndStubbornChild() {
+    let openGate!: () => void;
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    const writes: string[] = [];
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, prompt, opts: any) => {
+      if (prompt === "child") {
+        await gate;
+        writes.push("OLD");
+        return { responseText: "child done", session: mockSession(), aborted: true, steered: false };
+      }
+      await new Promise<void>((resolve) => opts.signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { responseText: "", session: mockSession(), aborted: true, steered: false };
+    });
+    manager = new AgentManager();
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", { description: "parent", isBackground: true });
+    const childId = manager.spawn(mockPi, mockCtx, "general-purpose", "child", {
+      description: "child", isBackground: true, parentAgentId: parentId, depth: 2,
+    });
+    return { parentId, childId, writes, openGate };
+  }
+
+  it("does not resolve while an aborted agent's owned child is still in a tool call", async () => {
+    const { parentId, childId, writes, openGate } = parentAndStubbornChild();
+
+    manager.abort(parentId);
+    await manager.getRecord(parentId)!.promise;
+    // The repro: the parent has settled and the child already reads "stopped",
+    // yet its write has not landed.
+    expect(manager.getRecord(childId)!.status).toBe("stopped");
+
+    let settled: boolean | undefined;
+    const waiting = manager.waitForSettled(parentId, 5_000).then((s) => { settled = s; });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled).toBeUndefined();
+
+    openGate();
+    await waiting;
+    expect(settled).toBe(true);
+    // Settled means the child's write is behind us: a replacement writing now
+    // cannot be overwritten by it.
+    writes.push("NEW");
+    expect(writes).toEqual(["OLD", "NEW"]);
+  });
+
+  it("also waits for a descendant spawned while the tree unwinds", async () => {
+    let openChild!: () => void;
+    const childGate = new Promise<void>((resolve) => { openChild = resolve; });
+    let openGrandchild!: () => void;
+    const grandchildGate = new Promise<void>((resolve) => { openGrandchild = resolve; });
+    let childId = "";
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, prompt, opts: any) => {
+      if (prompt === "child") {
+        await childGate;
+        // Its last act before returning: a background grandchild.
+        manager.spawn(mockPi, mockCtx, "general-purpose", "grandchild", {
+          description: "grandchild", isBackground: true, parentAgentId: childId, depth: 3,
+        });
+      } else if (prompt === "grandchild") {
+        await grandchildGate;
+      } else {
+        await new Promise<void>((resolve) => opts.signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+      return { responseText: "", session: mockSession(), aborted: true, steered: false };
+    });
+    manager = new AgentManager();
+    const parentId = manager.spawn(mockPi, mockCtx, "general-purpose", "parent", { description: "parent", isBackground: true });
+    childId = manager.spawn(mockPi, mockCtx, "general-purpose", "child", {
+      description: "child", isBackground: true, parentAgentId: parentId, depth: 2,
+    });
+
+    manager.abort(parentId);
+    let settled: boolean | undefined;
+    const waiting = manager.waitForSettled(parentId, 5_000).then((s) => { settled = s; });
+    openChild();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(settled, "the grandchild is still running").toBeUndefined();
+
+    openGrandchild();
+    await waiting;
+    expect(settled).toBe(true);
+  });
+
+  it("reports false at the bound when a descendant never settles", async () => {
+    const { parentId, openGate } = parentAndStubbornChild();
+
+    manager.abort(parentId);
+    expect(await manager.waitForSettled(parentId, 30)).toBe(false);
+    openGate();
+  });
+
+  it("resolves true at once for an agent that has already settled with no descendants", async () => {
+    resolvedRun();
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "solo", { description: "solo", isBackground: true });
+    await manager.getRecord(id)!.promise;
+
+    expect(await manager.waitForSettled(id, 1_000)).toBe(true);
+  });
+
+  // What `get` reads as `settling`: the parent's own run is over and both
+  // records read "stopped", but the child's write is still in flight.
+  it("reports a stopped agent as settling until its owned child's run ends", async () => {
+    const { parentId, childId, openGate } = parentAndStubbornChild();
+
+    manager.abort(parentId);
+    await manager.getRecord(parentId)!.promise;
+    expect(manager.getRecord(parentId)!.status).toBe("stopped");
+    expect(manager.isSettling(parentId)).toBe(true);
+    expect(manager.isSettling(childId)).toBe(true);
+
+    openGate();
+    await manager.getRecord(childId)!.promise;
+    expect(manager.isSettling(parentId)).toBe(false);
+    expect(manager.isSettling(childId)).toBe(false);
   });
 });

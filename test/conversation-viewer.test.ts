@@ -1,6 +1,6 @@
-import { initTheme } from "@earendil-works/pi-coding-agent";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../src/types.js";
+import type { ViewerBackgroundAction } from "../src/ui/conversation-viewer.js";
 
 // ── Mock wrapTextWithAnsi ──────────────────────────────────────────────
 // We need to control what wrapTextWithAnsi returns to simulate the
@@ -9,11 +9,32 @@ import type { AgentRecord } from "../src/types.js";
 // its import.
 
 let wrapOverride: ((text: string, width: number) => string[]) | null = null;
+/** Bumped per `new Markdown(...)`, so a test can assert the per-message cache holds. */
+let markdownConstructions = 0;
+/** Bumped per Markdown render attempt, including failed ones. */
+let markdownRenderCalls = 0;
+/** Forces the Markdown component to throw, for the viewer's fallback path. */
+let markdownThrows = false;
 
 vi.mock("@earendil-works/pi-tui", async (importOriginal) => {
   const original = await importOriginal<typeof import("@earendil-works/pi-tui")>();
   return {
     ...original,
+    Markdown: class extends original.Markdown {
+      constructor(...args: ConstructorParameters<typeof original.Markdown>) {
+        markdownConstructions++;
+        super(...args);
+      }
+      render(width: number): string[] {
+        markdownRenderCalls++;
+        // Real trigger is ~54 nested blockquotes overflowing pi-tui's recursive
+        // renderer. Forced rather than reproduced: a real overflow costs ~2.4s
+        // and its depth depends on the platform's stack limit, so reproducing it
+        // makes the test both slow and liable to stop triggering silently.
+        if (markdownThrows) throw new RangeError("Maximum call stack size exceeded");
+        return super.render(width);
+      }
+    },
     wrapTextWithAnsi: (...args: [string, number]) => {
       if (wrapOverride) return wrapOverride(...args);
       return original.wrapTextWithAnsi(...args);
@@ -23,8 +44,8 @@ vi.mock("@earendil-works/pi-tui", async (importOriginal) => {
 
 // Must import AFTER vi.mock declaration (vitest hoists vi.mock but the
 // dynamic import of the test subject must happen after)
-const { Text, visibleWidth } = await import("@earendil-works/pi-tui");
-const { ConversationViewer } = await import("../src/ui/conversation-viewer.js");
+const { visibleWidth } = await import("@earendil-works/pi-tui");
+const { ConversationViewer, RESULT_MAX_CHARS } = await import("../src/ui/conversation-viewer.js");
 
 // ── Helpers ────────────────────────────────────────────────────────────
 
@@ -72,9 +93,56 @@ function assertAllLinesFit(lines: string[], width: number) {
 
 // ── Tests ──────────────────────────────────────────────────────────────
 
-beforeAll(() => initTheme("dark"));
 beforeEach(() => {
   wrapOverride = null;
+  markdownConstructions = 0;
+  markdownRenderCalls = 0;
+  markdownThrows = false;
+});
+
+describe("ConversationViewer invocation line", () => {
+  /** The `↳` metadata row for a record, or "" when the viewer renders none. */
+  function invocationLine(invocation: AgentRecord["invocation"]): string {
+    const viewer = new ConversationViewer(
+      mockTui(30, 200), mockSession([]), mockRecord({ invocation }), undefined,
+      { fg: (_c: string, t: string) => t, bold: (t: string) => t } as any,
+      vi.fn(),
+    );
+    // The row arrives inside the overlay's frame, padded out to the right
+    // border; what is under test is the metadata it carries.
+    const row = viewer.render(200).find(l => l.includes("↳"));
+    return row ? row.slice(row.indexOf("↳")).replace(/\s*│\s*$/, "") : "";
+  }
+
+  // The canonical id, not the short label the widget uses: this overlay is
+  // opened to inspect one agent and has the width to disambiguate providers.
+  it("names the model with its provider", () => {
+    expect(invocationLine({
+      modelName: "sonnet 4.6",
+      modelId: "anthropic/claude-sonnet-4-6",
+      thinking: "high",
+      maxTurns: 60,
+    })).toBe("↳ anthropic/claude-sonnet-4-6 · thinking: high · max turns: 60");
+  });
+
+  it("falls back to the short label when no canonical id was captured", () => {
+    expect(invocationLine({ modelName: "sonnet 4.6", thinking: "high" }))
+      .toBe("↳ sonnet 4.6 · thinking: high");
+  });
+
+  it("discloses a model and level the run did not honor", () => {
+    expect(invocationLine({
+      modelName: "haiku 4.5",
+      modelId: "anthropic/claude-haiku-4-5",
+      requestedModel: "google/gemini-3-pro",
+      thinking: "low",
+      requestedThinking: "max",
+    })).toBe("↳ anthropic/claude-haiku-4-5 (asked google/gemini-3-pro) · thinking: low (asked max)");
+  });
+
+  it("renders no row at all for a record with no invocation", () => {
+    expect(invocationLine(undefined)).toBe("");
+  });
 });
 
 describe("ConversationViewer cost display", () => {
@@ -111,217 +179,36 @@ describe("ConversationViewer cost display", () => {
 });
 
 describe("ConversationViewer", () => {
-  it("uses Pi's message presentation instead of role labels and raw Markdown", () => {
+  it("closes with Ctrl+C when not composing", () => {
+    const done = vi.fn();
     const viewer = new ConversationViewer(
-      mockTui(), mockSession([
-        { role: "user", content: "**Important** question" },
-        { role: "assistant", content: [{ type: "text", text: "# Answer" }] },
-      ]), mockRecord({ status: "completed" }), undefined, ansiTheme(), vi.fn(),
+      mockTui(), mockSession(), mockRecord(), undefined, ansiTheme(), done,
     );
-    const lines = (viewer as any).buildContentLines(76).join("\n");
-    expect(lines).not.toContain("[User]");
-    expect(lines).not.toContain("[Assistant]");
-    expect(lines).not.toContain("**Important**");
-    expect(lines).not.toContain("# Answer");
-    expect(lines).toContain("Important");
-    expect(lines).toContain("Answer");
+
+    viewer.handleInput("\x03");
+
+    expect(done).toHaveBeenCalledOnce();
+    expect(done).toHaveBeenCalledWith(undefined);
   });
 
-  it("shows thinking blocks through Pi's assistant renderer", () => {
-    const viewer = new ConversationViewer(
-      mockTui(), mockSession([{ role: "assistant", content: [{ type: "thinking", thinking: "Checking the constraints" }] }]),
-      mockRecord({ status: "completed" }), undefined, ansiTheme(), vi.fn(),
-    );
-    expect((viewer as any).buildContentLines(76).join("\n")).toContain("Checking the constraints");
-  });
-
-  it("renders the assistant's partial message during streaming", () => {
-    type MessageEvent = { type: "message_update" | "message_end"; message: { role: "assistant"; content?: Array<{ type: "text"; text: string }> } };
-    let onEvent: (event: MessageEvent) => void = () => {};
-    const session = mockSession([{ role: "user", content: "Question" }]);
-    session.subscribe = vi.fn((listener: (event: MessageEvent) => void) => {
-      onEvent = listener;
-      return vi.fn();
-    });
-    const viewer = new ConversationViewer(
-      mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn(),
-    );
-    onEvent({ type: "message_update", message: { role: "assistant", content: [{ type: "text", text: "**Working** now" }] } });
-    const lines = (viewer as any).buildContentLines(76).join("\n");
-    expect(lines).toContain("Working");
-    expect(lines).not.toContain("**Working**");
-    onEvent({ type: "message_end", message: { role: "assistant" } });
-    expect((viewer as any).buildContentLines(76).join("\n")).not.toContain("Working");
-  });
-
-  it("shows a partial response before the first finalized message", () => {
-    let onEvent: (event: { type: "message_update"; message: { role: "assistant"; content: Array<{ type: "text"; text: string }> } }) => void = () => {};
-    const session = mockSession([]);
-    session.subscribe = vi.fn((listener: typeof onEvent) => { onEvent = listener; return vi.fn(); });
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn());
-    onEvent({ type: "message_update", message: { role: "assistant", content: [{ type: "text", text: "First response" }] } });
-    expect((viewer as any).buildContentLines(76).join("\n")).toContain("First response");
-  });
-
-  it("shows a tool call as its arguments stream in", () => {
-    let onEvent: (event: { type: "message_update"; message: { role: "assistant"; content: Array<{ type: "toolCall"; id: string; name: string; arguments: { path: string } }> } }) => void = () => {};
-    const session = mockSession([]);
-    session.subscribe = vi.fn((listener: typeof onEvent) => { onEvent = listener; return vi.fn(); });
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn());
-    onEvent({ type: "message_update", message: { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/stream.ts" } }] } });
-    expect((viewer as any).buildContentLines(76).join("\n")).toContain("src/stream.ts");
-  });
-
-  it("shows tool calls and results using Pi's tool presentation", () => {
-    const viewer = new ConversationViewer(
-      mockTui(), mockSession([
-        { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/example.ts" } }] },
-        { role: "toolResult", toolCallId: "call-1", toolName: "read", content: [{ type: "text", text: "hello from file" }], isError: false },
-      ]), mockRecord({ status: "completed" }), undefined, ansiTheme(), vi.fn(),
-    );
-    const lines = (viewer as any).buildContentLines(76).join("\n");
-    expect(lines).toContain("src/example.ts");
-    expect(lines).not.toContain("[Tool: read]");
-    expect(lines).not.toContain("[Result]");
-  });
-
-  it("toggles custom tool details with Ctrl+O and requests a redraw", () => {
-    const details = { insight: "Extra tool insight" };
-    const renderResult = vi.fn((result: { details: typeof details }, options: { expanded: boolean }) =>
-      new Text(options.expanded ? result.details.insight : "Compact result", 0, 0));
-    const session = mockSession([
-      { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "probe", arguments: {} }] },
-      { role: "toolResult", toolCallId: "call-1", toolName: "probe", content: [{ type: "text", text: "done" }], details, isError: false },
-    ]);
-    session.getToolDefinition = () => ({ renderResult });
-    const tui = mockTui();
-    const viewer = new ConversationViewer(tui, session, mockRecord(), undefined, ansiTheme(), vi.fn());
-    expect(viewer.render(80).join("\n")).toContain("Compact result");
-    expect(viewer.render(80).join("\n")).not.toContain(details.insight);
-
-    viewer.handleInput("\x0f");
-    expect(tui.requestRender).toHaveBeenCalled();
-    expect(viewer.render(80).join("\n")).toContain(details.insight);
-    expect(renderResult.mock.lastCall?.[0].details).toBe(details);
-
-    viewer.handleInput("\x0f");
-    expect(viewer.render(80).join("\n")).toContain("Compact result");
-    expect(viewer.render(80).join("\n")).not.toContain(details.insight);
-  });
-
-  it("keeps native tool components across renders", () => {
-    const renderCall = vi.fn(() => new Text("tool", 0, 0));
-    const session = mockSession([
-      { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "probe", arguments: {} }] },
-      { role: "toolResult", toolCallId: "call-1", toolName: "probe", content: [{ type: "text", text: "done" }], isError: false },
-    ]);
-    session.getToolDefinition = () => ({ renderCall });
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn());
-    (viewer as any).buildContentLines(76);
-    const initialCalls = renderCall.mock.calls.length;
-    (viewer as any).buildContentLines(76);
-    expect(renderCall).toHaveBeenCalledTimes(initialCalls);
-  });
-
-  it("updates a cached tool when its result arrives", () => {
-    const session = mockSession([
-      { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "probe", arguments: {} }] },
-    ]);
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn());
-    expect((viewer as any).buildContentLines(76).join("\n")).not.toContain("finished output");
-    session.messages.push({
-      role: "toolResult", toolCallId: "call-1", toolName: "probe",
-      content: [{ type: "text", text: "finished output" }], isError: false,
-    });
-    expect((viewer as any).buildContentLines(76).join("\n")).toContain("finished output");
-  });
-
-  it("keeps newly arriving tool calls and late results expanded", () => {
+  it("shows the current response once, from opening mid-stream through finalization", () => {
     const session = mockSession();
-    session.getToolDefinition = () => ({
-      renderCall: (_args: unknown, _theme: unknown, context: { expanded: boolean }) =>
-        new Text(context.expanded ? "Expanded call" : "Compact call", 0, 0),
-      renderResult: (result: { details: { insight: string } }, options: { expanded: boolean }) =>
-        new Text(options.expanded ? result.details.insight : "Compact result", 0, 0),
-    });
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn());
-    viewer.render(80);
-    viewer.handleInput("\x0f");
+    const partial = { role: "assistant", content: [{ type: "text", text: "**Draft answer**" }] };
+    session.state = { streamingMessage: partial };
+    const activity = { activeTools: new Map<string, string>(), toolUses: 0, responseText: "**Draft answer**", turnCount: 1 };
+    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), activity, ansiTheme(), vi.fn());
 
-    for (const id of ["first", "second"]) {
-      session.messages.push({ role: "assistant", content: [{ type: "toolCall", id, name: "probe", arguments: {} }] });
-      expect(viewer.render(80).join("\n")).toContain("Expanded call");
-      session.messages.push({
-        role: "toolResult", toolCallId: id, toolName: "probe", isError: false,
-        content: [{ type: "text", text: "done" }], details: { insight: `${id} insight` },
-      });
-      expect(viewer.render(80).join("\n")).toContain(`${id} insight`);
-    }
-    viewer.handleInput("\x0f");
-    const collapsed = viewer.render(80).join("\n");
-    expect(collapsed).toContain("Compact call");
-    expect(collapsed).not.toContain("Expanded call");
-    expect(collapsed).not.toContain("first insight");
-    expect(collapsed).not.toContain("second insight");
-  });
+    const live = viewer.render(80).join("\n");
+    expect(live.match(/Draft answer/g)).toHaveLength(1);
+    expect(live).not.toContain("**Draft answer**");
+    expect(live).not.toContain("waiting for first message");
 
-  it("leaves expansion keys with the steering composer", () => {
-    const session = mockSession([
-      { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "probe", arguments: {} }] },
-      { role: "toolResult", toolCallId: "call-1", toolName: "probe", content: [{ type: "text", text: "done" }], isError: false },
-    ]);
-    session.getToolDefinition = () => ({
-      renderResult: (_result: unknown, options: { expanded: boolean }) =>
-        new Text(options.expanded ? "Expanded result" : "Compact result", 0, 0),
-    });
-    const viewer = new ConversationViewer(
-      mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn(), undefined, undefined, vi.fn(),
-    );
-    viewer.render(80);
-    viewer.handleInput("\r");
-    viewer.handleInput("\x0f");
-    viewer.handleInput("\x1b");
-    expect(viewer.render(80).join("\n")).toContain("Compact result");
-    viewer.handleInput("\x0f");
-    expect(viewer.render(80).join("\n")).toContain("Expanded result");
-  });
-
-  it("clamps the reading position after collapse without enabling auto-follow", () => {
-    const session = mockSession([
-      { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "probe", arguments: {} }] },
-      { role: "toolResult", toolCallId: "call-1", toolName: "probe", content: [{ type: "text", text: "done" }], isError: false },
-    ]);
-    session.getToolDefinition = () => ({
-      renderResult: (_result: unknown, options: { expanded: boolean }) => new Text(
-        options.expanded ? Array.from({ length: 40 }, (_, i) => `Expanded line ${i}`).join("\n") : "Compact result", 0, 0,
-      ),
-    });
-    const viewer = new ConversationViewer(mockTui(20), session, mockRecord(), undefined, ansiTheme(), vi.fn());
-    viewer.render(80);
-    viewer.handleInput("\x0f");
-    expect(viewer.render(80).join("\n")).toContain("Expanded line 39");
-    viewer.handleInput("\x1b[A"); // Stop following at the expanded bottom.
-    viewer.handleInput("\x0f");
-    expect(viewer.render(80).join("\n")).toContain("Compact result");
-    viewer.handleInput("\x0f");
-    const expandedAgain = viewer.render(80).join("\n");
-    expect(expandedAgain).toContain("Expanded line 0");
-    expect(expandedAgain).not.toContain("Expanded line 39");
-  });
-
-  it("fits expanded custom output within narrow and resized viewports", () => {
-    const session = mockSession([
-      { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "probe", arguments: {} }] },
-      { role: "toolResult", toolCallId: "call-1", toolName: "probe", content: [{ type: "text", text: "done" }], isError: false },
-    ]);
-    session.getToolDefinition = () => ({
-      renderResult: (_result: unknown, options: { expanded: boolean }) =>
-        new Text(options.expanded ? `\x1b[32m${"界".repeat(100)}\x1b[0m` : "Compact result", 0, 0),
-    });
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn());
-    viewer.render(80);
-    viewer.handleInput("\x0f");
-    for (const width of [8, 40, 80, 120]) assertAllLinesFit(viewer.render(width), width);
+    session.state.streamingMessage = undefined;
+    session.messages.push({ role: "assistant", content: [{ type: "text", text: "Final answer" }] });
+    activity.responseText = "Final answer";
+    const final = viewer.render(80).join("\n");
+    expect(final.match(/Final answer/g)).toHaveLength(1);
+    expect(final).not.toContain("Draft answer");
   });
 
   describe("render width safety", () => {
@@ -505,6 +392,343 @@ describe("ConversationViewer", () => {
     });
   });
 
+  describe("Markdown rendering", () => {
+    /** ANSI stripped, so an assertion is about the text and not the styling. */
+    const strip = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
+
+    function viewerFor(
+      messages: any[],
+      mode?: "off" | "assistant" | "all",
+      onMode?: (m: any) => void,
+      /** Tall enough that the assertion reads the whole transcript, not the scrolled window. */
+      rows = 200,
+    ) {
+      return new ConversationViewer(
+        mockTui(rows, 80), mockSession(messages), mockRecord({ status: "completed" }), undefined,
+        ansiTheme(), vi.fn(), undefined, undefined, undefined, false,
+        mode ? () => mode : undefined, onMode,
+      );
+    }
+
+    const assistant = (text: string) => [{ role: "assistant", content: [{ type: "text", text }] }];
+    const result = (text: string) => [{ role: "toolResult", toolUseId: "t1", content: [{ type: "text", text }] }];
+
+    it("renders assistant Markdown by default instead of raw source markers", () => {
+      const out = strip(viewerFor(assistant("# Heading\n\n- first\n- second\n\n**bold**")).render(80).join("\n"));
+
+      expect(out).toContain("Heading");
+      expect(out).not.toContain("# Heading");
+      expect(out).not.toContain("**bold**");
+      expect(out).toContain("bold");
+    });
+
+    it("renders visible thinking in message order and in the selected Markdown mode", () => {
+      const message = { role: "assistant", content: [
+        { type: "text", text: "Before reasoning" },
+        { type: "thinking", thinking: "**Visible reasoning**" },
+        { type: "text", text: "After reasoning" },
+      ] };
+      const viewer = viewerFor([message], "off");
+      expect(strip(viewer.render(80).join("\n"))).toMatch(/Before reasoning[\s\S]*\*\*Visible reasoning\*\*[\s\S]*After reasoning/);
+      viewer.handleInput("m");
+      const markdown = strip(viewer.render(80).join("\n"));
+      expect(markdown).toContain("Visible reasoning");
+      expect(markdown).not.toContain("**Visible reasoning**");
+    });
+
+    it("never shows redacted thinking or signatures, and respects Pi's hide-thinking setting", () => {
+      const session = mockSession();
+      session.state = { streamingMessage: { role: "assistant", content: [
+        { type: "thinking", thinking: "ordinary reasoning", thinkingSignature: "opaque signature" },
+        { type: "thinking", redacted: true, thinking: "redacted payload" },
+        { type: "text", text: "the answer" },
+      ] } };
+      let hide = false;
+      session.settingsManager = { getHideThinkingBlock: () => hide };
+      const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, ansiTheme(), vi.fn());
+      const shown = viewer.render(80).join("\n");
+      expect(shown).toContain("ordinary reasoning");
+      expect(shown).not.toMatch(/redacted payload|opaque signature/);
+      hide = true;
+      const hidden = viewer.render(80).join("\n");
+      expect(hidden).toContain("the answer");
+      expect(hidden).not.toMatch(/ordinary reasoning|redacted payload|opaque signature/);
+    });
+
+    it("leaves assistant text verbatim under `off`", () => {
+      const out = strip(viewerFor(assistant("# Heading\n\n**bold**"), "off").render(80).join("\n"));
+
+      expect(out).toContain("# Heading");
+      expect(out).toContain("**bold**");
+    });
+
+    // The reason `all` is not the default: a tool result is arbitrary bytes, and
+    // a Markdown pass rewrites several constructs that occur constantly in real
+    // command output. Each line here is a rewrite reproduced against pi-tui.
+    it("leaves tool results byte-exact under the default mode", () => {
+      const raw = [
+        "#!/bin/sh",
+        "# section",
+        "3) alpha",
+        "7) beta",
+        "9) gamma",
+        "Section",
+        "---",
+        "next",
+      ].join("\n");
+      const out = strip(viewerFor(result(raw)).render(80).join("\n"));
+
+      for (const line of raw.split("\n")) expect(out).toContain(line);
+    });
+
+    it("renders tool-result Markdown under `all`", () => {
+      const out = strip(viewerFor(result("## ctx_execute\n\n- one\n- two"), "all").render(80).join("\n"));
+
+      expect(out).toContain("ctx_execute");
+      expect(out).not.toContain("## ctx_execute");
+    });
+
+    it("does not renumber ordered lists even when it does render them", () => {
+      const out = strip(viewerFor(result("3) alpha\n7) beta\n9) gamma"), "all").render(80).join("\n"));
+
+      expect(out).toContain("3) alpha");
+      expect(out).not.toContain("4. beta");
+    });
+
+    it("`m` cycles the mode, persists it, and shows it in the footer", () => {
+      const onMode = vi.fn();
+      const viewer = viewerFor(assistant("# Heading"), "assistant", onMode);
+
+      expect(strip(viewer.render(80).join("\n"))).toContain("m md");
+
+      viewer.handleInput("m");
+      expect(onMode).toHaveBeenLastCalledWith("all");
+      expect(strip(viewer.render(80).join("\n"))).toContain("m md+");
+
+      viewer.handleInput("m");
+      expect(onMode).toHaveBeenLastCalledWith("off");
+      const off = strip(viewer.render(80).join("\n"));
+      expect(off).toContain("m raw");
+      // The override, not just the label, is what took effect.
+      expect(off).toContain("# Heading");
+
+      viewer.handleInput("m");
+      expect(onMode).toHaveBeenLastCalledWith("assistant");
+    });
+
+    it("`m` still cycles when no persist hook is wired", () => {
+      const viewer = viewerFor(assistant("# Heading"), "assistant");
+      viewer.handleInput("m");
+      viewer.handleInput("m");
+
+      expect(strip(viewer.render(80).join("\n"))).toContain("# Heading");
+    });
+
+    it("`m` disarms a pending stop rather than confirming it", () => {
+      const onStop = vi.fn();
+      const viewer = new ConversationViewer(
+        mockTui(200, 80), mockSession(assistant("hi")), mockRecord({ status: "running" }), undefined,
+        ansiTheme(), vi.fn(), onStop,
+      );
+
+      viewer.handleInput("x");
+      viewer.handleInput("m");
+      viewer.handleInput("x");
+
+      expect(onStop).not.toHaveBeenCalled();
+    });
+
+    it("keeps the footer's navigation hints intact at 80 columns", () => {
+      const viewer = new ConversationViewer(
+        mockTui(200, 80), mockSession(assistant("hi")), mockRecord({ status: "running" }), undefined,
+        ansiTheme(), vi.fn(), vi.fn(), undefined, vi.fn(),
+      );
+      const lines = viewer.render(80);
+      const footer = strip(lines[lines.length - 2]);
+
+      expect(footer).toContain("Enter steer");
+      expect(footer).toContain("x stop");
+      expect(footer).toContain("m md");
+      expect(footer).toContain("Esc close");
+    });
+
+    it("caps a tool result at RESULT_MAX_CHARS, not 500, and says what it dropped", () => {
+      const lines = Array.from({ length: 3000 }, (_, i) => `line ${i}`);
+      const out = strip(viewerFor(result(lines.join("\n")), undefined, undefined, 4000).render(80).join("\n"));
+
+      expect(out).toContain("line 100");                       // far past the old 500-char cut
+      expect(out).not.toContain("line 2999");                  // but still bounded
+      expect(out).toMatch(/\.\.\. \(truncated, [\d.]+[kM]? more characters\)/);
+    });
+
+    it("puts the truncation notice outside the code fence it cut into", () => {
+      const text = `\`\`\`js\n${"const a = 1;\n".repeat(2000)}\`\`\``;
+      const viewer = viewerFor(result(text), "all", undefined, 4000);
+      const content = ((viewer as any).buildContentLines(76) as string[]).map(strip);
+      const note = content.find(l => l.includes("... (truncated"));
+
+      // Appended into the content it lands inside the unterminated fence, where
+      // it picks up the code-block indent and reads as a line of the tool's source.
+      expect(note).toMatch(/^\.\.\. \(truncated, [\d.]+[kM]? more characters\)$/);
+    });
+
+    it("reports the exact omitted character count", () => {
+      // UTF-16 code units, so the astral character here counts as two.
+      const text = `${"x".repeat(RESULT_MAX_CHARS)}😀x`;
+      const viewer = viewerFor(result(text));
+      const content = ((viewer as any).buildContentLines(76) as string[]).map(strip);
+
+      expect(content).toContain("... (truncated, 3 more characters)");
+    });
+
+    it("abbreviates a large omitted count so the notice fits a narrow frame", () => {
+      // The notice goes through truncateToWidth at innerW (width - 4). An exact
+      // count runs to seven digits on a multi-megabyte result and pushes the
+      // notice past 46, where the unit is cut off and only a number survives.
+      const text = `${"x".repeat(RESULT_MAX_CHARS)}${"y".repeat(1_100_000)}`;
+      const note = viewerFor(result(text)).render(50).map(strip).find(l => l.includes("truncated,"));
+
+      expect(note).toContain("1.1M more characters)");
+    });
+
+    it("rounds into the M bracket rather than reporting 1000k", () => {
+      // 999,999 / 1000 rounds to 1000.0 — the bracket has to be picked against
+      // the rounded value, not the raw one.
+      const text = `${"x".repeat(RESULT_MAX_CHARS)}${"y".repeat(999_999)}`;
+      const note = strip(viewerFor(result(text)).render(80).join("\n")).split("\n").find(l => l.includes("truncated,"));
+
+      expect(note).toContain("1M more characters");
+    });
+
+    it("falls back to literal wrapping once for an unsafe streaming prefix", () => {
+      // render() is on the TUI's critical path, so a parser throw must degrade
+      // rather than take the overlay down with it.
+      const messages = result("# heading");
+      const viewer = viewerFor(messages, "all");
+      markdownThrows = true;
+
+      expect(() => viewer.render(80)).not.toThrow();
+      expect(strip(viewer.render(80).join("\n"))).toContain("# heading");
+
+      // An append-only delta keeps the unsafe prefix, so it must stay literal
+      // without retrying the recursive parser on every streamed update.
+      messages[0].content[0].text += "\nmore";
+      expect(strip(viewer.render(80).join("\n"))).toContain("more");
+      expect(markdownRenderCalls).toBe(1);
+
+      markdownThrows = false;
+      expect(strip(viewer.render(80).join("\n"))).toContain("# heading");
+      expect(markdownRenderCalls).toBe(1);
+
+      // Replacing the failed content can remove the unsafe prefix, so it gets
+      // one fresh Markdown attempt instead of staying literal forever.
+      messages[0].content[0].text = "## safe";
+      const replaced = strip(viewer.render(80).join("\n"));
+      expect(markdownRenderCalls).toBe(2);
+      expect(replaced).toContain("safe");
+      expect(replaced).not.toContain("## safe");
+    });
+
+    it("tracks a tool result that keeps growing past the cap", () => {
+      // The live case: the capped prefix never changes, so the parse is reused,
+      // but the character count being held back has to keep moving.
+      const msg = { role: "toolResult", toolUseId: "t", content: [{ type: "text", text: `${"row\n".repeat(4500)}` }] };
+      const viewer = viewerFor([msg]);
+      const elided = () => {
+        const m = strip(((viewer as any).buildContentLines(76) as string[]).join("\n"))
+          .match(/truncated, ([\d.]+)([kM]?) more/);
+        return Number(m?.[1]) * (m?.[2] === "M" ? 1e6 : m?.[2] === "k" ? 1e3 : 1);
+      };
+
+      const before = elided();
+      msg.content[0].text += "row\n".repeat(1000);
+      const after = elided();
+
+      expect(before).toBeGreaterThan(0);
+      expect(after).toBeGreaterThan(before);
+      expect(markdownConstructions).toBe(0); // default mode: results take the literal path
+    });
+
+    it("leaves a result under the cap untouched", () => {
+      // Deliberately between the old 500-char cap and the new one, so the test
+      // discriminates the cap's value and not merely its existence.
+      const text = `head\n${"filler line\n".repeat(200)}tail`;
+      const out = strip(viewerFor(result(text), undefined, undefined, 600).render(80).join("\n"));
+
+      expect(text.length).toBeLessThan(RESULT_MAX_CHARS);
+      expect(out).toContain("head");
+      expect(out).toContain("tail");
+      expect(out).not.toContain("truncated");
+    });
+
+    it("caps bash output with the same rule as a tool result", () => {
+      const messages = [{ role: "bashExecution", command: "yes", output: "y\n".repeat(20000) }];
+      const out = strip(viewerFor(messages).render(80).join("\n"));
+
+      expect(out).toMatch(/\.\.\. \(truncated, [\d.]+[kM]? more characters\)/);
+    });
+
+    it("keeps tool results dim even when rendering them as Markdown", () => {
+      // Reads the content line directly: every bordered row carries the theme's
+      // escape on its `│`, so asserting on rendered output would pass either way.
+      const viewer = viewerFor(result("plain result text"), "all");
+      const line = (viewer as any).buildContentLines(76)
+        .find((l: string) => strip(l).includes("plain result text"));
+
+      expect(line).toContain("\x1b[38;5;240m");
+    });
+
+    it("keeps tool results dim on the literal path too", () => {
+      const viewer = viewerFor(result("plain result text"));
+      const line = (viewer as any).buildContentLines(76)
+        .find((l: string) => strip(l).includes("plain result text"));
+
+      expect(line).toContain("\x1b[38;5;240m");
+    });
+
+    it("reuses one Markdown per message across renders", () => {
+      const viewer = viewerFor(assistant("# Heading"));
+      viewer.render(80);
+      const afterFirst = markdownConstructions;
+      viewer.render(80);
+      viewer.render(80);
+
+      expect(afterFirst).toBe(1);
+      expect(markdownConstructions).toBe(afterFirst);
+    });
+
+    it("re-renders a message whose text is still streaming", () => {
+      const messages = assistant("# One");
+      const viewer = viewerFor(messages);
+      expect(strip(viewer.render(80).join("\n"))).toContain("One");
+
+      messages[0].content[0].text = "# Two";
+      const out = strip(viewer.render(80).join("\n"));
+
+      expect(out).toContain("Two");
+      expect(out).not.toContain("One");
+      expect(markdownConstructions).toBe(1);
+    });
+
+    it("renders Markdown to fit, so the overwidth clamp never has to cut it", () => {
+      const text = `# ${"Heading ".repeat(20)}\n\n| a | b |\n|---|---|\n| ${"x".repeat(90)} | 2 |\n\n\`\`\`js\nconst x = ${"1".repeat(120)};\n\`\`\``;
+      // From 20 up: below that the `[Assistant]` role label is itself wider than
+      // the viewport, so the clamp legitimately fires on chrome rather than content.
+      // Narrower widths stay covered by the wrapTextWithAnsi safety net above.
+      for (const w of [20, 40, 80, 120]) {
+        const viewer = new ConversationViewer(
+          mockTui(30, w), mockSession(assistant(text)), mockRecord(), undefined, ansiTheme(), vi.fn(),
+        );
+        const content = (viewer as any).buildContentLines(w) as string[];
+
+        assertAllLinesFit(content, w);
+        // `truncateToWidth` is the #7 backstop, not what keeps these in bounds —
+        // if it fires on Markdown output, content is being silently cut.
+        expect(content.filter(l => strip(l).endsWith("..."))).toEqual([]);
+      }
+    });
+  });
+
   describe("safety net against upstream wrapTextWithAnsi bugs", () => {
     // These tests call buildContentLines() directly (via the private method)
     // because render() has its own truncation via row(). The safety net in
@@ -647,6 +871,64 @@ describe("ConversationViewer", () => {
       );
       expect(viewer.render(W).join("\n")).not.toContain("x stop");
       expect(() => { viewer.handleInput("x"); viewer.handleInput("x"); }).not.toThrow();
+    });
+  });
+
+  describe("background key", () => {
+    const W = 80;
+
+    const backgroundViewer = (record: AgentRecord, action?: ViewerBackgroundAction, width = W) =>
+      new ConversationViewer(
+        mockTui(30, width), mockSession([]), record, undefined, ansiTheme(),
+        vi.fn(), vi.fn(), undefined, vi.fn(), false, undefined, undefined, "auto", action,
+      );
+
+    /** An action available until it is sent, as the extension's is. */
+    const oneShotAction = () => {
+      let available = true;
+      const send = vi.fn(() => { available = false; });
+      return { available: () => available, send };
+    };
+
+    it("offers b while the owner says the run can be handed off, and sends once", () => {
+      const action = oneShotAction();
+      const viewer = backgroundViewer(mockRecord({ status: "running" }), action);
+
+      expect(viewer.render(W).join("\n")).toContain("b bg");
+      viewer.handleInput("b");
+      expect(action.send).toHaveBeenCalledTimes(1);
+
+      expect(viewer.render(W).join("\n")).not.toContain("b bg");
+      viewer.handleInput("b");
+      expect(action.send).toHaveBeenCalledTimes(1);
+    });
+
+    it("hides and ignores b when the owner says it is unavailable", () => {
+      // The record alone cannot say: a blocking, running agent-generator spawn
+      // has no tool call to release. Only the owner's answer counts.
+      const send = vi.fn();
+      const viewer = backgroundViewer(
+        mockRecord({ status: "running", blocking: true }), { available: () => false, send },
+      );
+      expect(viewer.render(W).join("\n")).not.toContain("b bg");
+      viewer.handleInput("b");
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it("omits b entirely when no action is supplied", () => {
+      const viewer = backgroundViewer(mockRecord({ status: "running", blocking: true }), undefined);
+      expect(viewer.render(W).join("\n")).not.toContain("b bg");
+      expect(() => viewer.handleInput("b")).not.toThrow();
+    });
+
+    it("keeps the footer within width at 80 columns with every action showing", () => {
+      const viewer = backgroundViewer(mockRecord({ status: "running" }), oneShotAction(), 80);
+      const lines = viewer.render(80);
+      const footer = lines.find(l => l.includes("b bg"));
+      expect(footer).toBeDefined();
+      expect(footer).toContain("Enter steer");
+      expect(footer).toContain("x stop");
+      assertAllLinesFit(lines, 80);
     });
   });
 

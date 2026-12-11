@@ -38,6 +38,9 @@ function makePi() {
     registerMessageRenderer: vi.fn(),
     registerTool: vi.fn((tool: any) => tools.set(tool.name, tool)),
     registerCommand: vi.fn(),
+    registerEntryRenderer: vi.fn(),
+    registerFlag: vi.fn(),
+    getFlag: vi.fn(),
     on: vi.fn((event: string, handler: any) => lifecycle.set(event, handler)),
     events: {
       emit: vi.fn((event: string, payload: any) => { emitted.push({ event, payload }); }),
@@ -208,69 +211,6 @@ describe("Agent tool — background resume wiring", () => {
     await lifecycle.get("session_shutdown")?.({}, ctx);
   });
 
-  it("anchors a reopened record's transcript after its persisted history", async () => {
-    vi.useFakeTimers();
-    try {
-      const sessionFile = join(cwd, "persisted-agent.jsonl");
-      writeFileSync(sessionFile, "");
-      session.sessionManager = { getSessionFile: () => sessionFile };
-
-      const { pi, tools, lifecycle } = makePi();
-      subagentsExtension(pi);
-      const ctx = makeCtx(cwd);
-      const oldId = agentIdOf(await tools.get("Agent").execute(
-        "spawn-call",
-        { prompt: "first task", description: "First task", subagent_type: "general-purpose", run_in_background: true },
-        undefined,
-        undefined,
-        ctx,
-      ));
-      const registry = (globalThis as any)[Symbol.for("pi-subagents:manager")];
-      await registry.getRecord(oldId).promise;
-      registry.getRecord(oldId).completedAt = Date.now() - 11 * 60_000;
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(registry.getRecord(oldId)).toBeUndefined();
-
-      session = {
-        ...session,
-        subscribe: vi.fn(() => vi.fn()),
-        dispose: vi.fn(),
-        sessionManager: { getSessionFile: () => sessionFile },
-      };
-      vi.mocked(writeInitialEntry).mockClear();
-      vi.mocked(ensureOutputFile).mockClear();
-      vi.mocked(streamToOutputFile).mockClear();
-
-      await tools.get("Agent").execute(
-        "resume-call",
-        {
-          prompt: "keep going",
-          description: "ignored resume label",
-          subagent_type: "Explore",
-          resume: oldId,
-          run_in_background: true,
-        },
-        undefined,
-        undefined,
-        ctx,
-      );
-
-      expect(writeInitialEntry).not.toHaveBeenCalled();
-      expect(ensureOutputFile).toHaveBeenCalledTimes(1);
-      expect(streamToOutputFile).toHaveBeenCalledWith(
-        session,
-        expect.any(String),
-        expect.any(String),
-        cwd,
-        3,
-      );
-
-      await lifecycle.get("session_shutdown")?.({}, ctx);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   // Resume ignores subagent_type — the record keeps the type it was spawned
   // with — so a "created" event carrying the caller's type would re-register the
   // agent under the wrong one in cross-extension mirrors keyed by id.
@@ -344,6 +284,54 @@ describe("Agent tool — background resume wiring", () => {
     // Foreground resume returns the answer inline — no background handoff text.
     expect(resultText(res)).toContain("inline answer");
     expect(resultText(res)).not.toContain("You will be notified");
+
+    await lifecycle.get("session_shutdown")?.({}, ctx);
+  });
+
+  // #368 — the turn limit a spawn enforces must reach a resume too. Neither
+  // resume branch handed the effective max_turns or a turn counter to the
+  // runner, so a resumed agent ran unbounded and its widget stayed at turn 1.
+  it("passes the effective turn limit and a turn counter to a background resume (#368)", async () => {
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+    const ctx = makeCtx(cwd);
+    const id = await spawnSettled(tools, ctx);
+
+    vi.mocked(resumeAgent).mockClear();
+    await tools.get("Agent").execute(
+      "resume-call",
+      { prompt: "keep going", description: "Keep going", subagent_type: "general-purpose", resume: id, run_in_background: true, max_turns: 7 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(resumeAgent).toHaveBeenCalledTimes(1);
+    const opts = vi.mocked(resumeAgent).mock.calls[0][2];
+    expect(opts.maxTurns).toBe(7);
+    expect(typeof opts.onTurnEnd).toBe("function");
+
+    await lifecycle.get("session_shutdown")?.({}, ctx);
+  });
+
+  it("passes the effective turn limit to a foreground resume (#368)", async () => {
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+    const ctx = makeCtx(cwd);
+    const id = await spawnSettled(tools, ctx);
+
+    vi.mocked(resumeAgent).mockClear();
+    await tools.get("Agent").execute(
+      "resume-call",
+      { prompt: "keep going", description: "Keep going", subagent_type: "general-purpose", resume: id, run_in_background: false, max_turns: 7 },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    expect(resumeAgent).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(resumeAgent).mock.calls[0][2].maxTurns).toBe(7);
 
     await lifecycle.get("session_shutdown")?.({}, ctx);
   });

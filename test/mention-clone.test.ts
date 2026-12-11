@@ -13,41 +13,47 @@
  * because the caller starts the agent directly on `spawned: false` and a
  * rejection would instead lose the mention entirely.
  */
-import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Hoisted: vi.mock's factory is lifted above the imports, so it cannot close
 // over ordinary top-level consts.
-const { buildSessionContext, createAgentSession, inMemory } = vi.hoisted(() => ({
-  buildSessionContext: vi.fn(),
+const { createAgentSession, inMemory, loaders } = vi.hoisted(() => ({
   createAgentSession: vi.fn(),
   inMemory: vi.fn(),
+  loaders: [] as any[],
 }));
 
 vi.mock("@earendil-works/pi-coding-agent", async () => {
   const actual = await vi.importActual<any>("@earendil-works/pi-coding-agent");
   return {
     ...actual,
-    buildSessionContext,
     createAgentSession,
-    SessionManager: { ...actual.SessionManager, inMemory: inMemory.mockImplementation((cwd) => actual.SessionManager.inMemory(cwd)) },
+    // Records its options; a real one would read the user's agent dir.
+    DefaultResourceLoader: class {
+      reload = vi.fn(async () => {});
+      constructor(public options: any) {
+        loaders.push(this);
+      }
+    },
+    SessionManager: { ...actual.SessionManager, inMemory },
   };
 });
 
+import { setCacheRetention } from "../src/cache-retention.js";
 import { agentMentionReminder } from "../src/mention.js";
 import { runMentionClone } from "../src/mention-clone.js";
 
-/** One user turn and its reply, as buildSessionContext resolves them. */
-const CONVERSATION = [
-  { role: "user", content: [{ type: "text", text: "hi" }] },
-  { role: "assistant", content: [{ type: "text", text: "hello" }] },
+/** The parent's root-to-leaf path: one user turn and its reply. */
+const BRANCH = [
+  { type: "message", id: "e1", message: { role: "user", content: [{ type: "text", text: "hi" }] } },
+  { type: "message", id: "e2", message: { role: "assistant", content: [{ type: "text", text: "hello" }] } },
 ] as any[];
 
 beforeEach(() => {
   createAgentSession.mockReset();
-  inMemory.mockClear();
-  buildSessionContext.mockReset();
-  buildSessionContext.mockReturnValue({ messages: CONVERSATION, thinkingLevel: "high", model: null } as any);
+  inMemory.mockReset();
+  inMemory.mockReturnValue({ kind: "in-memory-session-manager" } as any);
+  loaders.length = 0;
 });
 
 /** The main session's context — the one the spawn must be attributed to. */
@@ -59,8 +65,7 @@ function mainCtx(overrides: Record<string, unknown> = {}) {
     modelRegistry: { runtime: { kind: "runtime" } },
     getSystemPrompt: vi.fn(() => "the live system prompt"),
     sessionManager: {
-      getEntries: vi.fn(() => [{ type: "message" }] as any[]),
-      getLeafId: vi.fn(() => "leaf-1"),
+      getBranch: vi.fn(() => BRANCH),
     },
     ...overrides,
   } as any;
@@ -97,9 +102,8 @@ function visibleTools(opts: any): any[] {
  * the tools Pi would really expose reach it, so a clone built with an allowlist
  * that hides its own tool prompts a model with nothing to call.
  */
-function cloneSession(turn?: (tool: any, options: any) => Promise<void> | void) {
+function cloneSession(turn?: (tool: any) => Promise<void> | void) {
   const session = {
-    agent: { state: { systemPrompt: "rebuilt-from-cwd", messages: [] as any[] } },
     prompt: vi.fn(async () => {}),
     dispose: vi.fn(),
   } as any;
@@ -108,7 +112,7 @@ function cloneSession(turn?: (tool: any, options: any) => Promise<void> | void) 
     session.prompt.mockImplementation(async () => {
       // No tool, no tool call: the model can only answer in prose.
       if (tools.length === 0) return;
-      await turn?.(tools[0], opts);
+      await turn?.(tools[0]);
     });
     session.createdWith = opts;
     return { session };
@@ -131,36 +135,14 @@ const opts = (over: Record<string, unknown> = {}) => ({
 }) as any;
 
 describe("cloning the conversation", () => {
-  it("feeds the canonical session manager before the model turn", async () => {
-    cloneSession(async (tool, options) => {
-      expect(options.sessionManager.buildSessionContext().messages).toEqual(CONVERSATION);
-      await callsAgent()(tool);
-    });
+  it("carries the conversation's own entries, not a rendering of them", async () => {
+    // The whole point: the copy reasons over what the main model can see. Pi
+    // builds every request from the session manager, so that is where they go.
+    cloneSession(callsAgent());
 
-    expect(await runMentionClone(opts())).toEqual({ spawned: true });
-  });
+    await runMentionClone(opts());
 
-  it("projects compacted and edited context instead of the unedited session path", async () => {
-    const pi = await vi.importActual<typeof piCodingAgent>(
-      "@earendil-works/pi-coding-agent",
-    );
-    const main = pi.SessionManager.inMemory("/repo");
-    main.appendMessage({ role: "user", content: "old history", timestamp: 1 });
-    const kept = main.appendMessage({ role: "user", content: "retained", timestamp: 2 });
-    main.appendCompaction("older turns", kept, 50);
-    const projected = pi.buildSessionContext(main.getEntries(), main.getLeafId()).messages;
-    const edited = [{ role: "user" as const, content: "edited retained", timestamp: 3 }];
-    const projectedManager = Object.assign(main, {
-      buildSessionProjection: vi.fn(() => ({ messages: [...projected.slice(0, 1), ...edited] })),
-    });
-    cloneSession(async (tool, options) => {
-      const messages = options.sessionManager.buildSessionContext().messages;
-      expect(pi.convertToLlm(messages)).toEqual(pi.convertToLlm([...projected.slice(0, 1), ...edited]));
-      await callsAgent()(tool);
-    });
-
-    expect(await runMentionClone(opts({ ctx: mainCtx({ sessionManager: projectedManager }) }))).toEqual({ spawned: true });
-    expect(projectedManager.buildSessionProjection).toHaveBeenCalled();
+    expect(inMemory).toHaveBeenCalledWith("/repo", undefined, BRANCH);
   });
 
   it("takes the conversation from memory, never from the session file", async () => {
@@ -172,8 +154,10 @@ describe("cloning the conversation", () => {
 
     await runMentionClone(o);
 
-    expect(buildSessionContext).toHaveBeenCalledWith([{ type: "message" }], "leaf-1");
-    expect(createAgentSession.mock.calls[0][0].sessionManager.isPersisted()).toBe(false);
+    expect(o.ctx.sessionManager.getBranch).toHaveBeenCalledWith();
+    expect(createAgentSession.mock.calls[0][0].sessionManager).toEqual({
+      kind: "in-memory-session-manager",
+    });
   });
 
   it("thinks at the level the session is really on", async () => {
@@ -184,13 +168,10 @@ describe("cloning the conversation", () => {
     expect(createAgentSession.mock.calls[0][0].thinkingLevel).toBe("high");
   });
 
-  it("omits the level rather than taking buildSessionContext's, which lies", async () => {
-    // getSessionContextSettings starts at "off" and moves only on an explicit
-    // thinking_level_change entry, so a session where nobody ran /think reports
-    // "off". Passing that would silently think less than the user asked for;
-    // omitting it lets createAgentSession resolve the real level from settings.
-    // Also the Pi <0.82.0 path, where ctx has no thinkingLevel at all.
-    buildSessionContext.mockReturnValue({ messages: CONVERSATION, thinkingLevel: "off", model: null } as any);
+  it("omits the level when the session has none, so settings decide", async () => {
+    // Passing "off" for a session where nobody ran /think would silently think
+    // less than the user asked for; omitting it lets createAgentSession resolve
+    // the real level from settings.
     const o = opts({ ctx: mainCtx({ thinkingLevel: undefined }) });
     cloneSession(callsAgent());
 
@@ -202,15 +183,44 @@ describe("cloning the conversation", () => {
   it("clones a conversation that has not started yet", async () => {
     // First input of a fresh session. There is no history to carry, which is an
     // answer and not a failure — the copy still runs on the main model and
-    // still makes the call.
-    buildSessionContext.mockReturnValue({ messages: [], thinkingLevel: "medium", model: null } as any);
-    const o = opts();
-    const session = cloneSession(callsAgent());
+    // system prompt, and still makes the call.
+    const o = opts({ ctx: mainCtx({ sessionManager: { getBranch: vi.fn(() => []) } }) });
+    cloneSession(callsAgent());
 
     const result = await runMentionClone(o);
 
     expect(result).toEqual({ spawned: true });
-    expect(session.agent.state.messages).toEqual([]);
+    expect(inMemory).toHaveBeenCalledWith("/repo", undefined, []);
+    expect(loaders[0].options.systemPromptOverride(undefined)).toBe("the live system prompt");
+  });
+
+  it("carries the live system prompt rather than the one it rebuilt", async () => {
+    // createAgentSession derives a prompt from cwd and agentDir. Close, but not
+    // what the user's model is working under — extensions add to it per turn.
+    // Pi rebuilds the prompt on every request, so it goes in through the loader.
+    cloneSession(callsAgent());
+
+    await runMentionClone(opts());
+
+    expect(loaders).toHaveLength(1);
+    expect(loaders[0].reload).toHaveBeenCalled();
+    expect(createAgentSession.mock.calls[0][0].resourceLoader).toBe(loaders[0]);
+    expect(loaders[0].options.systemPromptOverride("from SYSTEM.md")).toBe("the live system prompt");
+  });
+
+  it("adds nothing the live prompt already contains", async () => {
+    // The rendered prompt already holds AGENTS.md, skills and APPEND_SYSTEM.md.
+    // Loading them again would put each in the clone's prompt twice.
+    cloneSession(callsAgent());
+
+    await runMentionClone(opts());
+
+    expect(loaders[0].options).toMatchObject({
+      noContextFiles: true,
+      noSkills: true,
+      noExtensions: true,
+    });
+    expect(loaders[0].options.appendSystemPromptOverride(["addendum"])).toEqual([]);
   });
 
   it("inherits the parent's model, thinking level and providers", async () => {
@@ -222,6 +232,21 @@ describe("cloning the conversation", () => {
     expect(built.model).toEqual({ id: "main-model" });
     expect(built.thinkingLevel).toBe("high");
     expect(built.modelRuntime).toEqual({ kind: "runtime" });
+  });
+
+  it("applies the prompt cache retention setting to the clone's model calls", async () => {
+    const session = cloneSession(callsAgent());
+    const inner = vi.fn((_m: unknown, _c: unknown, _o?: { cacheRetention?: string }) => undefined);
+    session.agent = { streamFunction: inner };
+    setCacheRetention("short");
+    try {
+      await runMentionClone(opts());
+    } finally {
+      setCacheRetention("inherit");
+    }
+
+    session.agent.streamFunction("model", "context", {});
+    expect(inner.mock.calls[0]?.[2]).toEqual({ cacheRetention: "short" });
   });
 
   it("gives the clone the Agent tool and nothing else", async () => {

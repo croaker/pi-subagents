@@ -154,6 +154,86 @@ describe("AgentManager — record GC", () => {
   });
 });
 
+// A nested child runs on an in-memory session, so eviction is final: its parent
+// can no longer resume it, collect it, or be handed its unread result (#475).
+// The parent is its only reader, so the child lives as long as the parent's record.
+describe("AgentManager — record GC of nested children (#475)", () => {
+  let manager: AgentManager;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    manager?.dispose();
+    vi.useRealTimers();
+  });
+
+  const STALE = TEN_MINUTES + 30_000;
+
+  function spawnParent(running: boolean) {
+    vi.mocked(runAgent).mockImplementationOnce(() =>
+      running
+        ? new Promise(() => {})
+        : Promise.resolve({ responseText: "done", session: { dispose: vi.fn() }, aborted: false, steered: false } as any),
+    );
+    return manager.spawn(mockPi, mockCtx, "X", "parent", { description: "parent", isBackground: true });
+  }
+
+  async function settledChild(parentAgentId: string) {
+    const dispose = vi.fn();
+    vi.mocked(runAgent).mockResolvedValueOnce({
+      responseText: "child done",
+      session: { dispose } as any,
+      aborted: false,
+      steered: false,
+    } as any);
+    const id = manager.spawn(mockPi, mockCtx, "X", "child", { description: "child", isBackground: true, parentAgentId });
+    await manager.getRecord(id)!.promise;
+    const record = manager.getRecord(id)!;
+    record.completedAt = Date.now() - STALE;
+    return { id, record, dispose };
+  }
+
+  it("keeps a finished nested child while its parent is still running", async () => {
+    manager = new AgentManager();
+    const parentId = spawnParent(true);
+    const { id, dispose } = await settledChild(parentId);
+
+    await vi.advanceTimersByTimeAsync(TICK * 5);
+
+    expect(manager.getRecord(id)?.result).toBe("child done");
+    expect(dispose).not.toHaveBeenCalled();
+  });
+
+  it("keeps a nested child while its finished parent is still inside its own window", async () => {
+    manager = new AgentManager();
+    const parentId = spawnParent(false);
+    await manager.getRecord(parentId)!.promise;
+    manager.getRecord(parentId)!.completedAt = Date.now() - (TEN_MINUTES - 2 * TICK);
+    const { id } = await settledChild(parentId);
+
+    await vi.advanceTimersByTimeAsync(TICK);
+
+    expect(manager.getRecord(parentId)).toBeDefined();
+    expect(manager.getRecord(id)).toBeDefined();
+  });
+
+  it("evicts the nested child in the same sweep that evicts its parent", async () => {
+    manager = new AgentManager();
+    const parentId = spawnParent(false);
+    await manager.getRecord(parentId)!.promise;
+    manager.getRecord(parentId)!.completedAt = Date.now() - STALE;
+    const { id, dispose } = await settledChild(parentId);
+
+    await vi.advanceTimersByTimeAsync(TICK);
+
+    expect(manager.getRecord(parentId)).toBeUndefined();
+    expect(manager.getRecord(id)).toBeUndefined();
+    expect(dispose).toHaveBeenCalled();
+  });
+});
+
 // Eviction is exactly the moment a handle would otherwise stop working. These
 // cover what outlives it: enough to find the agent's session on disk and
 // reopen the conversation, and the name held so nothing else claims it.
@@ -167,7 +247,7 @@ describe("AgentManager — tombstones outliving the GC", () => {
   });
 
   /** Spawn, settle, and age past the cutoff so the next tick evicts it. */
-  async function evictable(type: string, prompt: string, sessionFile?: string, name?: string) {
+  async function evictable(type: string, prompt: string, sessionFile?: string) {
     vi.mocked(runAgent).mockResolvedValue({
       responseText: "done",
       session: { dispose: vi.fn() } as any,
@@ -175,7 +255,7 @@ describe("AgentManager — tombstones outliving the GC", () => {
       steered: false,
     } as any);
     manager ??= new AgentManager();
-    const id = manager.spawn(mockPi, mockCtx, type, prompt, { description: prompt, isBackground: true, name });
+    const id = manager.spawn(mockPi, mockCtx, type, prompt, { description: prompt, isBackground: true });
     const record = manager.getRecord(id)!;
     await record.promise;
     record.sessionFile = sessionFile;
@@ -196,45 +276,15 @@ describe("AgentManager — tombstones outliving the GC", () => {
     });
   });
 
-  it("resolves an evicted agent by its old id for Agent-tool resume", async () => {
-    manager = new AgentManager();
-    const { id } = await evictable("Explore", "audit the RPC path", "/sessions/explore.jsonl");
-
-    await vi.advanceTimersByTimeAsync(TICK);
-
-    expect(manager.resolveResume(id)).toMatchObject({
-      kind: "tombstone",
-      entry: { id, handle: "explore", sessionFile: "/sessions/explore.jsonl" },
-    });
-  });
-
-  it("resolves an evicted agent by the name assigned at spawn", async () => {
-    manager = new AgentManager();
-    const { id } = await evictable(
-      "general-purpose",
-      "implement checkpoint two",
-      "/sessions/checkpoint-2.jsonl",
-      "checkpoint-2-implementer",
-    );
-
-    await vi.advanceTimersByTimeAsync(TICK);
-
-    expect(manager.resolveResume("checkpoint-2-implementer")).toMatchObject({
-      kind: "tombstone",
-      entry: { id, alias: "checkpoint-2-implementer", sessionFile: "/sessions/checkpoint-2.jsonl" },
-    });
-  });
-
   it("leaves nothing behind when the session was only ever in memory", async () => {
     // Without a file there is no conversation to reopen, so promising a resume
     // would be a lie — the mention has to fall through to starting a new agent.
     manager = new AgentManager();
-    const { id } = await evictable("Explore", "ephemeral", undefined);
+    await evictable("Explore", "ephemeral", undefined);
 
     await vi.advanceTimersByTimeAsync(TICK);
 
     expect(manager.resolveMention("explore")).toBeUndefined();
-    expect(manager.resolveResume(id)).toBeUndefined();
     expect(manager.listTombstones()).toHaveLength(0);
   });
 
@@ -285,7 +335,7 @@ describe("AgentManager — tombstones outliving the GC", () => {
     // The resume path's whole contract: `handleBase(type)` cannot reproduce a
     // numbered handle, so the spawn takes the tombstone's names verbatim.
     manager = new AgentManager();
-    const { id: oldId } = await evictable("Explore", "first", "/sessions/first.jsonl");
+    await evictable("Explore", "first", "/sessions/first.jsonl");
     manager.spawn(mockPi, mockCtx, "Explore", "second", { description: "second", isBackground: true });
     await vi.advanceTimersByTimeAsync(TICK);
 
@@ -297,27 +347,6 @@ describe("AgentManager — tombstones outliving the GC", () => {
     } as any);
 
     expect(manager.getRecord(id)).toMatchObject({ handle: "explore", alias: "auth-audit" });
-    // A retry carrying the old id follows the replacement record instead of
-    // reopening the same persisted conversation a second time.
-    expect(manager.resolveResume(oldId)).toMatchObject({ kind: "live", record: { id } });
-  });
-
-  it("lets the old id retry after a replacement fails before creating a session", async () => {
-    manager = new AgentManager();
-    const { id: oldId } = await evictable("Explore", "first", "/sessions/first.jsonl");
-    await vi.advanceTimersByTimeAsync(TICK);
-
-    vi.mocked(runAgent).mockRejectedValue(new Error("could not open session"));
-    const replacementId = manager.spawn(mockPi, mockCtx, "Explore", "resumed", {
-      description: "first",
-      isBackground: true,
-      resumeSessionFile: "/sessions/first.jsonl",
-      reclaim: { handle: "explore" },
-    } as any);
-    await manager.getRecord(replacementId)!.promise;
-
-    expect(manager.resolveResume(oldId)).toMatchObject({ kind: "tombstone", entry: { id: oldId } });
-    expect(manager.getRecord(replacementId)).toBeUndefined();
   });
 
   it("ignores a reclaim on a nested child, which has no name to hold", async () => {

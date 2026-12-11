@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { DEFAULT_AGENTS } from "../src/default-agents.js";
 import { resolveAgentInvocationConfig, resolveJoinMode } from "../src/invocation-config.js";
 import type { AgentConfig } from "../src/types.js";
 
@@ -51,30 +52,12 @@ describe("resolveAgentInvocationConfig", () => {
     expect(resolved.isolation).toBe("worktree");
   });
 
-  it("lets tool-call params override embedded defaults", () => {
-    const resolved = resolveAgentInvocationConfig(
-      makeConfig({
-        isDefault: true,
-        thinking: "low",
-      }),
-      {
-        thinking: "high",
-      },
-    );
-
+  it("defaults Explore to low thinking but honors an explicit effort without reporting an override", () => {
+    const explore = DEFAULT_AGENTS.get("Explore");
+    expect(resolveAgentInvocationConfig(explore, {}).thinking).toBe("low");
+    const resolved = resolveAgentInvocationConfig(explore, { thinking: "high" });
     expect(resolved.thinking).toBe("high");
-  });
-
-  it("uses embedded defaults when tool-call params are omitted", () => {
-    const resolved = resolveAgentInvocationConfig(
-      makeConfig({
-        isDefault: true,
-        thinking: "low",
-      }),
-      {},
-    );
-
-    expect(resolved.thinking).toBe("low");
+    expect(resolved.overridden).toBeUndefined();
   });
 
   it("uses tool-call params when no agent config is available", () => {
@@ -172,5 +155,48 @@ describe("resolveJoinMode", () => {
   it("ignores join mode for foreground agents", () => {
     expect(resolveJoinMode("smart", false)).toBeUndefined();
     expect(resolveJoinMode("group", false)).toBeUndefined();
+  });
+});
+
+describe("resolveAgentInvocationConfig — overridden params (#182)", () => {
+  it("records the caller's values when the agent file outranks them", () => {
+    const resolved = resolveAgentInvocationConfig(
+      makeConfig({ model: "provider/config-model", thinking: "low" }),
+      { model: "provider/param-model", thinking: "max" },
+    );
+
+    expect(resolved.overridden).toEqual({ thinking: "max", model: "provider/param-model" });
+  });
+
+  it("records nothing when the caller got what they asked for", () => {
+    const resolved = resolveAgentInvocationConfig(
+      makeConfig({ model: "provider/same", thinking: "high" }),
+      { model: "provider/same", thinking: "high" },
+    );
+
+    expect(resolved.overridden).toBeUndefined();
+  });
+
+  it("records nothing when only one side named a value", () => {
+    // Config-only is the agent's own default, not an override; param-only won
+    // outright. Neither is a request that went unhonored.
+    expect(resolveAgentInvocationConfig(
+      makeConfig({ model: "provider/config-model", thinking: "low" }),
+      {},
+    ).overridden).toBeUndefined();
+
+    expect(resolveAgentInvocationConfig(
+      makeConfig(),
+      { model: "provider/param-model", thinking: "max" },
+    ).overridden).toBeUndefined();
+  });
+
+  it("records each field independently", () => {
+    const resolved = resolveAgentInvocationConfig(
+      makeConfig({ thinking: "low" }),
+      { model: "provider/param-model", thinking: "max" },
+    );
+
+    expect(resolved.overridden).toEqual({ thinking: "max", model: undefined });
   });
 });

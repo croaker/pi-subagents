@@ -87,8 +87,8 @@ function finishedRun(session: any) {
 }
 
 /** Boot the real extension. `outputTranscript: false` keeps the run off disk. */
-function boot(settings: Record<string, unknown> = {}) {
-  hermetic = hermeticDir({ settings: { outputTranscript: false, ...settings } });
+function boot(settings: Record<string, unknown> = {}, agentFiles?: Record<string, string>) {
+  hermetic = hermeticDir({ settings: { outputTranscript: false, ...settings }, agentFiles });
   const b = makePi();
   subagentsExtension(b.pi);
   booted = b.lifecycle;
@@ -101,8 +101,8 @@ function boot(settings: Record<string, unknown> = {}) {
  * direct in either mode, so only the tests that START an agent by mention need
  * this — every other `boot()` below is on the default `model` mode.
  */
-function bootDirect(settings: Record<string, unknown> = {}) {
-  return boot({ agentMentions: "direct", ...settings });
+function bootDirect(settings: Record<string, unknown> = {}, agentFiles?: Record<string, string>) {
+  return boot({ agentMentions: "direct", ...settings }, agentFiles);
 }
 
 async function spawnBackground(tools: Map<string, any>, subagent_type = "Explore"): Promise<string> {
@@ -556,6 +556,70 @@ describe("mentioning an agent that has never run", () => {
   });
 });
 
+describe("an agent file's inherit_context on a mention start (#300)", () => {
+  // A mention is the user starting the agent from this session, so the file
+  // decides in either mode — unlike RPC, where the caller does. Model mode's
+  // clone spawn goes through the Agent tool, which already applies it; these
+  // pin the two paths that spawn directly.
+  const memo = { memo: "---\ndescription: summarizes the session\ninherit_context: true\n---\nbody" };
+
+  it("hands the conversation to a direct-mode start", async () => {
+    const { lifecycle } = bootDirect({}, memo);
+    heldRun(fakeSession());
+
+    await send(lifecycle, "@memo summarize what we did");
+
+    expect(runAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      "memo",
+      "summarize what we did",
+      expect.objectContaining({ inheritContext: true }),
+    );
+  });
+
+  it("hands the conversation to the fallback when the clone cannot start it", async () => {
+    const { lifecycle } = boot({}, memo);
+    heldRun(fakeSession());
+    vi.mocked(runMentionClone).mockResolvedValue({ spawned: false, error: "no session file" });
+
+    await send(lifecycle, "@memo summarize what we did");
+    await flush();
+
+    expect(runAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      "memo",
+      "summarize what we did",
+      expect.objectContaining({ inheritContext: true }),
+    );
+  });
+
+  it("reads the agent file as it is now, not as it was at boot", async () => {
+    // The spawn reloads agent files before resolving model, thinking and max
+    // turns; inherit_context must not be the one field read from the old copy.
+    const { lifecycle } = bootDirect({}, { memo: "---\ndescription: summarizes the session\n---\nbody" });
+    heldRun(fakeSession());
+    writeFileSync(join(process.cwd(), ".pi", "agents", "memo.md"), memo.memo);
+
+    await send(lifecycle, "@memo summarize what we did");
+
+    expect(runAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      "memo",
+      "summarize what we did",
+      expect.objectContaining({ inheritContext: true }),
+    );
+  });
+
+  it("forces nothing for an agent whose file does not ask", async () => {
+    const { lifecycle } = bootDirect();
+    heldRun(fakeSession());
+
+    await send(lifecycle, "@explore go");
+
+    expect((vi.mocked(runAgent).mock.calls[0][3] as any).inheritContext).toBeUndefined();
+  });
+});
+
 describe("letting a clone of the conversation start the agent", () => {
   /** The clone stands in for a real forked session; mention-clone.test.ts covers the real one. */
   function cloneReturns(result: { spawned: boolean; error?: string }) {
@@ -580,15 +644,15 @@ describe("letting a clone of the conversation start the agent", () => {
     // The type, not the handle as typed — `subagent_type` is not lowercased.
     // The tool must be the registered one, or the clone's spawn would be a
     // second implementation rather than an ordinary top-level call.
-    const { tools, lifecycle } = boot();
+    const { tools, lifecycle } = boot({}, { Plan: "---\ndescription: Plans migrations\n---\nSketch the migration." });
     cloneReturns({ spawned: true });
 
-    await send(lifecycle, "@explore sketch the migration");
+    await send(lifecycle, "@plan sketch the migration");
     await flush();
 
     expect(runMentionClone).toHaveBeenCalledWith(
       expect.objectContaining({
-        type: "Explore",
+        type: "Plan",
         message: "sketch the migration",
         agentTool: tools.get("Agent"),
       }),
@@ -1050,147 +1114,6 @@ describe("resuming an evicted agent by name", () => {
     expect(uiCtx.ui.notify).toHaveBeenCalledWith("Resuming @explore", "info");
   });
 
-  it("lets the Agent tool reopen an evicted session by its old id", async () => {
-    const { tools } = boot();
-    finishedRun(fakeSession());
-    const oldId = await spawnBackground(tools);
-    await flush();
-    const manager = await evict(oldId);
-    vi.mocked(runAgent).mockClear();
-    heldRun(fakeSession());
-
-    const params = {
-      prompt: "anything else?",
-      description: "ignored resume label",
-      subagent_type: "general-purpose",
-      resume: oldId,
-      run_in_background: true,
-    };
-    const reopened = await tools.get("Agent").execute(
-      "tc-resume",
-      params,
-      undefined,
-      undefined,
-      ctx(),
-    );
-    const newId = /Agent ID: (\S+)/.exec(textOf(reopened))![1];
-
-    expect(newId).not.toBe(oldId);
-    expect(textOf(reopened)).toContain(`Previous agent ID: ${oldId}`);
-    expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
-      expect.anything(),
-      "Explore",
-      "anything else?",
-      expect.objectContaining({ resumeSessionFile: sessionPath() }),
-    );
-    expect(manager.getRecord(newId)).toMatchObject({
-      type: "Explore",
-      description: "find flaky tests",
-      handle: "explore",
-    });
-
-    // Retrying with the stale id follows the replacement record. It must not
-    // fork the same persisted conversation while the reopened run is live.
-    const retry = await tools.get("Agent").execute(
-      "tc-retry",
-      { ...params, run_in_background: false },
-      undefined,
-      undefined,
-      ctx(),
-    );
-    expect(textOf(retry)).toContain("still running");
-    expect(vi.mocked(runAgent)).toHaveBeenCalledTimes(1);
-  });
-
-  it("lets the Agent tool reopen an evicted session by its assigned name", async () => {
-    const { tools } = boot();
-    finishedRun(fakeSession());
-    const spawned = await tools.get("Agent").execute(
-      "tc-named",
-      {
-        prompt: "implement checkpoint two",
-        description: "implement checkpoint two",
-        subagent_type: "general-purpose",
-        name: "checkpoint-2-implementer",
-        run_in_background: true,
-      },
-      undefined,
-      undefined,
-      ctx(),
-    );
-    const oldId = /Agent ID: (\S+)/.exec(textOf(spawned))![1];
-    await flush();
-    await evict(oldId);
-    vi.mocked(runAgent).mockClear();
-    heldRun(fakeSession());
-
-    const reopened = await tools.get("Agent").execute(
-      "tc-resume",
-      {
-        prompt: "add review-driven coverage",
-        description: "add review-driven coverage",
-        subagent_type: "general-purpose",
-        resume: "checkpoint-2-implementer",
-        run_in_background: true,
-      },
-      undefined,
-      undefined,
-      ctx(),
-    );
-
-    expect(textOf(reopened)).not.toContain("Agent not found");
-    expect(textOf(reopened)).toContain(`Previous agent ID: ${oldId}`);
-    expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
-      expect.anything(),
-      "general-purpose",
-      "add review-driven coverage",
-      expect.objectContaining({ resumeSessionFile: sessionPath() }),
-    );
-  });
-
-  it("can reopen an evicted session in the foreground", async () => {
-    const { tools } = boot();
-    finishedRun(fakeSession());
-    const oldId = await spawnBackground(tools);
-    await flush();
-    await evict(oldId);
-    vi.mocked(runAgent).mockClear();
-    const reopenedSession = fakeSession();
-    vi.mocked(runAgent).mockImplementation(async (_ctx: any, _type: any, _prompt: any, opts: any) => {
-      opts.onSessionCreated?.(reopenedSession);
-      return {
-        responseText: "reopened answer",
-        session: reopenedSession,
-        aborted: false,
-        steered: false,
-        failure: undefined,
-      } as any;
-    });
-
-    const reopened = await tools.get("Agent").execute(
-      "tc-resume",
-      {
-        prompt: "anything else?",
-        description: "ignored resume label",
-        subagent_type: "general-purpose",
-        resume: oldId,
-        run_in_background: false,
-      },
-      undefined,
-      undefined,
-      ctx(),
-    );
-
-    expect(textOf(reopened)).toContain("Agent reopened as");
-    expect(textOf(reopened)).toContain("reopened answer");
-    expect(vi.mocked(runAgent)).toHaveBeenCalledWith(
-      expect.anything(),
-      "Explore",
-      "anything else?",
-      expect.objectContaining({ resumeSessionFile: sessionPath() }),
-    );
-  });
-
   it("hands the resumed agent the handle back instead of numbering it", async () => {
     // Otherwise the resume lands on `@explore-2` and the tombstone keeps
     // `@explore`, so the name the user just typed still points at the corpse.
@@ -1422,6 +1345,28 @@ describe("resuming an evicted agent by name", () => {
     );
   });
 
+  it("refuses when the agent's work lived in a worktree that is gone", async () => {
+    // Settling removed the worktree after committing its edits to a branch.
+    // Claude Code refuses this resume rather than continue the work elsewhere.
+    const { lifecycle, tools } = boot();
+    finishedRun(fakeSession());
+    const id = await spawnBackground(tools);
+    await flush();
+    const record = (globalThis as any)[Symbol.for("pi-subagents:manager")].getRecord(id);
+    record.worktree = { path: "/gone", branch: "pi-agent-x", baseSha: "abc", workPath: "/gone" };
+    record.worktreeResult = { hasChanges: true, branch: "pi-agent-x" };
+    await evict(id);
+    vi.mocked(runAgent).mockClear();
+
+    const uiCtx = ctx();
+    await lifecycle.get("input")({ type: "input", text: "@explore anything else?", source: "interactive" }, uiCtx);
+
+    expect(vi.mocked(runAgent)).not.toHaveBeenCalled();
+    expect(uiCtx.ui.notify).toHaveBeenCalledWith(
+      "Could not resume @explore — its worktree no longer exists.", "warning",
+    );
+  });
+
   it("forgets an unopenable session so the next mention starts fresh", async () => {
     // A row that can only ever fail is worse than no row: it holds the handle
     // and refuses every message sent to it.
@@ -1484,44 +1429,6 @@ describe("handles as tool arguments", () => {
     );
 
     expect(session.steer).toHaveBeenCalledWith("keep going");
-  });
-
-  it("resumes a retained agent in the foreground by its assigned name", async () => {
-    const { tools } = boot();
-    const session = fakeSession();
-    finishedRun(session);
-    vi.mocked(resumeAgent).mockResolvedValue({ text: "second answer", failure: undefined } as any);
-    await tools.get("Agent").execute(
-      "tc-named",
-      {
-        prompt: "implement checkpoint two",
-        description: "implement checkpoint two",
-        subagent_type: "general-purpose",
-        name: "checkpoint-2-implementer",
-        run_in_background: true,
-      },
-      undefined,
-      undefined,
-      ctx(),
-    );
-    await flush();
-
-    const resumed = await tools.get("Agent").execute(
-      "tc-resume",
-      {
-        prompt: "add review-driven coverage",
-        description: "add review-driven coverage",
-        subagent_type: "general-purpose",
-        resume: "checkpoint-2-implementer",
-        run_in_background: false,
-      },
-      undefined,
-      undefined,
-      ctx(),
-    );
-
-    expect(textOf(resumed)).toContain("second answer");
-    expect(resumeAgent).toHaveBeenCalledWith(session, "add review-driven coverage", expect.anything());
   });
 
   it("reads a result by handle", async () => {
